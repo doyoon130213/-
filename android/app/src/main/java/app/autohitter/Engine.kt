@@ -180,12 +180,19 @@ class Engine {
         if (!active || plan == null) return null
         if (now < coolUntil) return null
         val at = plan.t - c.offset
-        // 다음 프레임을 기다리면 늦을 때 예약한다. 이미 80ms 넘게 지났으면 포기.
-        if (at - now > frameDt * 1.5 || now - at > 0.08) return null
+        // 다음 프레임을 기다리면 늦을 때 예약한다.
+        if (at - now > frameDt * 1.5) return null
+        // 칠 때가 지났어도 공이 아직 도착 전이면 바로 친다(안 치는 것보다 낫다).
+        if (now > plan.t + 0.03) {
+            pitchInfo += " · 너무 늦게 알아채 못 침"
+            return null
+        }
+        if (now > at + 0.005) pitchInfo += " · ${((now - at) * 1000).toInt()}ms 늦게 알아챔"
 
         val tm = target
         val (hx, hy) = if (tm != null && c.tapMarker) tm.x to tm.y else c.hitX to c.hitY
-        coolUntil = max(at, now) + c.cooldown
+        // 이 공이 지나갈 때까지는(도착 + 0.3초) 다시 치지 않는다(쉬는 시간을 짧게 해도 같은 공을 두 번 치지 않게).
+        coolUntil = max(max(at, now) + c.cooldown, plan.t + 0.3)
         lastTapTrack = cur.toString()
         lastHow = plan.why
         // 공이 노란 원 자리에 오는 순간의 크기를 그 자리의 '도착 크기'로 배운다.
@@ -233,7 +240,14 @@ class Engine {
      */
     private fun planApproach(cur: Tracker, g: Marker?, h: Marker?, c: EngineCfg): Plan? {
         if (!approaching(cur, g?.r?.toDouble() ?: (c.targetD / 2.0))) return null
+        // 처음 본 뒤로 1.6배 넘게 커진 것만 믿는다. 진짜 공은 투수 손(아주 작을 때)부터 보이므로
+        // 도착 0.15초 전에도 이미 2배쯤 커져 있다. 제자리에서 조금 커지는 투수 몸 등은 여기서 걸러진다.
+        if (cur.growth() < MIN_PLAN_GROWTH) return null
+        // 지금도 계속 커지는 중이어야 한다(커지다 멈춘 것은 공이 아니다).
+        if (cur.recentGrowthRatio() < 0.4) return null
         val p = cur.persp(c.curve) ?: return cur.predictSize(c.targetD.toDouble())?.let { Plan(it, "크기(기본)") }
+        // 궤적이 매끄러워야 한다(이리저리 튀는 잡티 거르기)
+        if (cur.perspPosErr(p) > max(2.5, 0.25 * cur.last()!!.r)) return null
         val end = p.sEnd(1.0)
         val pos = g ?: h
         val u = c.unit.toDouble()
@@ -271,7 +285,10 @@ class Engine {
         if (pos != null) {
             val (s, d) = p.closest(pos.x.toDouble(), pos.y.toDouble(), -0.25, end)
             val gate = max(if (pos.solid) pos.r * 1.5f else pos.r * 0.6f, c.unit * 0.04f).toDouble()
-            if (d <= gate && s < end - 0.002 && p.speed(s) >= c.unit * 0.3) sPos = s
+            // 그 순간 공 크기도 도착 크기쯤이어야 한다(멀리 내다본 궤적이 엉뚱하게 지나가는 것 막기)
+            val rAt = p.r(s)
+            val sizeOk = rAt > rRef * 0.6 && rAt < rRef * 1.8
+            if (d <= gate && s < end - 0.002 && p.speed(s) >= c.unit * 0.3 && sizeOk) sPos = s
         }
 
         val s = when {
@@ -344,7 +361,8 @@ class Engine {
                 val old = tracks.filter { it !== best }.minByOrNull { it.lastT() } ?: break
                 tracks.remove(old)
             }
-            val tr = Tracker(keep = 10, maxGap = 0.2)
+            // 공이 날아오는 동안 전부(0.4초 넘게) 기억한다: 길게 볼수록 일찍 쳐야 할 때도 예측이 정확하다.
+            val tr = Tracker(keep = 24, maxGap = 0.2)
             tr.add(ts, cd.ball)
             tracks.add(tr)
         }
@@ -353,14 +371,14 @@ class Engine {
     /**
      * 곧게 다가오는 공인지. 투수 몸이나 배경이 바뀌며 생기는 잔상은 크기가 들쭉날쭉하거나 천천히 변하므로 걸러진다.
      *  - 5번 이상 따라갔다
-     *  - 충분히 커졌다(도착 크기의 30% 이상): 아주 작은 점은 크기 오차가 커서 믿지 않는다
+     *  - 충분히 커졌다(도착 크기의 20% 이상): 아주 작은 점은 크기 오차가 커서 믿지 않는다
      *  - 빠르게 커진다(1/r 직선 기울기): 날아오는 공은 1초에 몇 배씩 커진다
      *  - 넓이도 함께 커진다
      *  - 1/r 직선에 잘 맞는다
      */
     private fun approaching(t: Tracker, refR: Double): Boolean {
         if (t.size < 5) return false
-        if (t.maxR() < refR * 0.3) return false
+        if (t.maxR() < refR * 0.2) return false
         if (t.approach() < 2.0) return false
         val g = t.growth()
         if (g < 1.3) return false
@@ -390,5 +408,7 @@ class Engine {
     companion object {
         /** 배운 것이 없을 때: 도착할 때 공 크기 ÷ 노란 원 크기 (사진에서 잰 값: 도착 직전 54px ÷ 노란 원 45px, 도착은 조금 더 커서) */
         const val GHOST_TO_BALL = 1.25
+        /** 탭을 계획하려면 처음 본 뒤로 이만큼 커져 있어야 한다 */
+        const val MIN_PLAN_GROWTH = 1.6
     }
 }

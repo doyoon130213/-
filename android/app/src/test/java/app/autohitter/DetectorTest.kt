@@ -375,30 +375,24 @@ class DetectorTest {
         }
     }
 
-    /**
-     * 코스마다 도착 크기가 다르다: 투구 전에 노란 원(유령 공)이 도착 자리에 도착 크기로 뜨고, 공을 던지면 사라진다.
-     * 엔진은 공이 그 자리·크기에 오는 순간 노란 원 자리를 탭해야 한다.
-     */
-    @Test
-    fun engineUsesYellowGhostPerPitch() {
+    private class GhostRun(val taps: List<TapPlan>, val eng: Engine, val rec: Recorder)
+
+    /** 노란 원(유령 공)이 투구 전에 도착 자리에 뜨고, 공을 던지면 사라지는 장면 3개를 엔진에 넣는다. */
+    private fun runGhostPitches(offset: Double, fps: Double): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
             sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
-            useMarker = true, tapMarker = true, curve = true, offset = 0.0, cooldown = 0.8, unit = 300f,
+            useMarker = true, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
         )
-        // (도착 x, 도착 y, 도착 반지름): 반지름이 코스마다 다르다
-        val pitches = listOf(Triple(110.0, 260.0, 26.0), Triple(200.0, 300.0, 18.0), Triple(150.0, 230.0, 22.0))
         val eng = Engine()
         val rec = Recorder()
         val taps = ArrayList<TapPlan>()
-        val cyc = 2.0
-        val fps = 30.0
         var t = 0.0
-        while (t < cyc * pitches.size) {
-            val k = (t / cyc).toInt()
-            val (ax, ay, ar) = pitches[k]
-            val lt = t - k * cyc
+        while (t < GHOST_CYC * GHOST_PITCHES.size) {
+            val k = (t / GHOST_CYC).toInt()
+            val (ax, ay, ar) = GHOST_PITCHES[k]
+            val lt = t - k * GHOST_CYC
             val px = IntArray(w * h) { 0xFF302820.toInt() }
             fun disk(cx: Double, cy: Double, r: Double, c: Int) {
                 for (y in (cy - r).toInt()..(cy + r).toInt()) for (x in (cx - r).toInt()..(cx + r).toInt()) {
@@ -423,10 +417,20 @@ class DetectorTest {
             rec.add(px, w, 0, 0, w, h, t, eng, plan)
             t += 1 / fps
         }
-        assertEquals("taps=$taps", pitches.size, taps.size)
+        return GhostRun(taps, eng, rec)
+    }
+
+    /**
+     * 코스마다 도착 크기가 다르다: 투구 전에 노란 원(유령 공)이 도착 자리에 뜨고, 공을 던지면 사라진다.
+     * 엔진은 공이 그 자리에 오는 순간 노란 원 자리를 탭해야 한다.
+     */
+    @Test
+    fun engineUsesYellowGhostPerPitch() {
+        val (taps, eng, rec) = runGhostPitches(0.0, 30.0).let { Triple(it.taps, it.eng, it.rec) }
+        assertEquals("taps=$taps", GHOST_PITCHES.size, taps.size)
         for ((i, tp) in taps.withIndex()) {
-            val (ax, ay, _) = pitches[i]
-            assertEquals("pitch $i ${tp.how}", i * cyc + 1.45, tp.at, 0.02)
+            val (ax, ay, _) = GHOST_PITCHES[i]
+            assertEquals("pitch $i ${tp.how}", i * GHOST_CYC + 1.45, tp.at, 0.02)
             assertEquals(ax, tp.x.toDouble(), 2.0)
             assertEquals(ay, tp.y.toDouble(), 2.0)
         }
@@ -441,5 +445,23 @@ class DetectorTest {
         val m2 = SizeMap(); m2.decode(eng.sizes.encode())
         assertEquals(eng.sizes.size, m2.size)
         assertEquals(eng.sizes.ratio()!!, m2.ratio()!!, 0.01)
+    }
+
+    /** 게임은 공이 도착하기 150ms 전에 눌러야 맞는다: 그만큼 일찍 예측해서 쳐야 한다(30·60fps). */
+    @Test
+    fun engineTapsEarlyWithLargeOffset() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps).taps
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    companion object {
+        const val GHOST_CYC = 2.0
+        // (도착 x, 도착 y, 도착 반지름): 반지름이 코스마다 다르다
+        val GHOST_PITCHES = listOf(Triple(110.0, 260.0, 26.0), Triple(200.0, 300.0, 18.0), Triple(150.0, 230.0, 22.0))
     }
 }

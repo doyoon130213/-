@@ -525,7 +525,8 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     /** 현재 속력 (px/s). 점이 3개 미만이면 0. */
     fun speed(): Double {
         if (ts.size < 3) return 0.0
-        return hypot(fit(xs, 1)[1], fit(ys, 1)[1])
+        val from = max(0, ts.size - 5)
+        return hypot(fit(xs, 1, null, from)[1], fit(ys, 1, null, from)[1])
     }
 
     fun last(): Ball? =
@@ -535,9 +536,10 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         if (ts.isNotEmpty() && t - ts.last() > maxGap) reset()
         if (b == null) return
         if (ts.size >= 3) {
-            // 예측에서 너무 벗어나면 다른 물체로 보고 새로 시작한다.
-            val cx = fit(xs, 1)
-            val cy = fit(ys, 1)
+            // 예측(최근 몇 점으로 이은 직선)에서 너무 벗어나면 다른 물체로 보고 새로 시작한다.
+            val from = max(0, ts.size - 4)
+            val cx = fit(xs, 1, null, from)
+            val cy = fit(ys, 1, null, from)
             val dt = t - ts.last()
             val err = hypot(ev(cx, dt) - b.x, ev(cy, dt) - b.y)
             val step = hypot(xs.last() - xs[xs.size - 2], ys.last() - ys[ys.size - 2])
@@ -627,8 +629,11 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             us.addLast(xs[i] * w)
             vs.addLast(ys[i] * w)
         }
-        val deg = if (curve && ts.size >= 6) 2 else 1
-        return Persp(t0, wf, fit(us, deg), fit(vs, deg))
+        // x/r 의 오차는 작은 공일수록 커서(위치 오차 ÷ r) 큰 공에 무게(r^2)를 준다.
+        val wts = rs.map { it * it }
+        // 휘는 공(2차)은 점이 충분하고 오래 봤을 때만: 짧은 궤적의 2차식은 멀리 내다볼 때 크게 빗나간다.
+        val deg = if (curve && ts.size >= 8 && span() >= 0.15) 2 else 1
+        return Persp(t0, wf, fit(us, deg, wts), fit(vs, deg, wts))
     }
 
     /** 마지막으로 본 시각 */
@@ -665,11 +670,48 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     fun sizeFitErr(): Double {
         if (ts.size < 3) return 1.0
         val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
-        val c = fit(inv, 1, rs.map { it * it })
+        val wts = rs.map { it * it }
+        val c = fit(inv, 1, wts)
         val t0 = ts.last()
         var e = 0.0
-        for (i in ts.indices) e += abs(ev(c, ts[i] - t0) - inv[i]) / inv[i]
-        return e / ts.size
+        var sw = 0.0
+        // 작은 공은 크기 오차가 커서 덜 믿는다(무게 r^2)
+        for (i in ts.indices) { e += wts[i] * abs(ev(c, ts[i] - t0) - inv[i]) / inv[i]; sw += wts[i] }
+        return e / sw
+    }
+
+    /**
+     * 최근(약 0.07초)에도 1/r 직선대로 커지고 있는지: 최근 기울기 ÷ 전체 기울기.
+     * 진짜 공은 1에 가깝고, 커지다 멈춘 것(투수 몸, 장면 바뀜)은 0에 가깝다. 점이 모자라면 1.
+     */
+    fun recentGrowthRatio(): Double {
+        if (ts.size < 4) return 1.0
+        var from = ts.size - 3
+        while (from > 0 && ts.last() - ts[from] < 0.07) from--
+        val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
+        val all = fit(inv, 1, rs.map { it * it * it * it })
+        val rec = fit(inv, 1, null, from)
+        if (all[1] >= 0) return 0.0
+        return rec[1] / all[1]
+    }
+
+    /**
+     * 원근 궤적에서 관측 위치가 벗어난 정도(px, 큰 공에 무게 r^2).
+     * 진짜 공은 매끄럽게 날아와 1~2px 안쪽이고, 이리저리 튀는 잡티는 훨씬 크다.
+     */
+    fun perspPosErr(p: Persp): Double {
+        var e = 0.0
+        var sw = 0.0
+        val t0 = ts.last()
+        for (i in ts.indices) {
+            val s = ts[i] - t0
+            val wt = rs[i] * rs[i]
+            val dx = xs[i] - p.x(s)
+            val dy = ys[i] - p.y(s)
+            e += wt * (dx * dx + dy * dy)
+            sw += wt
+        }
+        return if (sw > 0) kotlin.math.sqrt(e / sw) else 0.0
     }
 
     /** 처음 본 뒤로 지난 시간 */
@@ -712,11 +754,11 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     }
 
     /** 마지막 시각을 0으로 둔 다항식 최소제곱 맞춤. 계수는 낮은 차수부터. */
-    private fun fit(v: ArrayDeque<Double>, deg: Int, wts: List<Double>? = null): DoubleArray {
+    private fun fit(v: ArrayDeque<Double>, deg: Int, wts: List<Double>? = null, from: Int = 0): DoubleArray {
         val m = deg + 1
         val a = Array(m) { DoubleArray(m + 1) }
         val t0 = ts.last()
-        for (i in ts.indices) {
+        for (i in from until ts.size) {
             val t = ts[i] - t0
             val pw = DoubleArray(2 * m)
             pw[0] = 1.0
@@ -731,7 +773,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             var piv = col
             for (r in col + 1 until m) if (abs(a[r][col]) > abs(a[piv][col])) piv = r
             val tmp = a[col]; a[col] = a[piv]; a[piv] = tmp
-            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1, wts).copyOf(m) else doubleArrayOf(v.last(), 0.0)
+            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1, wts, from).copyOf(m) else doubleArrayOf(v.last(), 0.0)
             for (r in 0 until m) {
                 if (r == col) continue
                 val f = a[r][col] / a[col][col]

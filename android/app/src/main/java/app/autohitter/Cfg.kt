@@ -7,6 +7,8 @@ class Cfg(ctx: Context) {
     companion object {
         /** 노란 원도 없고 배운 것도 없을 때 '공이 도착한 크기' = 화면 짧은 변의 6% (게임 사진에서 도착 직전 공 5.6%) */
         const val AUTO_TARGET = 0.06f
+        /** 기본 타이밍: 공이 도착하기 150ms 전에 누른다(게임은 스윙 시간만큼 미리 눌러야 맞는다. 사용자 확인 값) */
+        const val DEFAULT_OFFSET = 150
     }
 
     private val sp = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -27,7 +29,7 @@ class Cfg(ctx: Context) {
     @Volatile var radius = sp.getInt("radius", 150)
     @Volatile var target = sp.getInt("target", 0)    // 0 = 자동
     @Volatile var curve = sp.getBoolean("curve", true)
-    @Volatile var offset = sp.getInt("offset", 45)
+    @Volatile var offset = sp.getInt("offset", DEFAULT_OFFSET)
     @Volatile var cooldown = sp.getInt("cooldown", 800)
     @Volatile var hold = sp.getInt("hold", 20)
     @Volatile var guide = sp.getBoolean("guide", true)
@@ -45,7 +47,7 @@ class Cfg(ctx: Context) {
     /** 위치 말고 인식·타이밍 설정만 기본값으로 */
     fun resetTuning() {
         motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 3; maxD = 0; sizeMode = true
-        radius = 150; target = 0; curve = true; offset = 45; cooldown = 800; hold = 20; guide = true
+        radius = 150; target = 0; curve = true; offset = DEFAULT_OFFSET; cooldown = 800; hold = 20; guide = true
         color = 0xFFFFFF; ballSet = true
         save()
     }
@@ -64,6 +66,12 @@ class Cfg(ctx: Context) {
             offset = 45; target = 0; useMarker = true; tapMarker = true; sizeMode = true
             sizeMap = ""
             sp.edit().putInt("ver", 6).apply()
+            save()
+        }
+        // 1.6 업데이트: 기본 타이밍을 +150ms로. 직접 바꾼 값은 그대로 둔다.
+        if (sp.getInt("ver", 0) < 7) {
+            if (offset == 45) offset = DEFAULT_OFFSET
+            sp.edit().putInt("ver", 7).apply()
             save()
         }
     }
