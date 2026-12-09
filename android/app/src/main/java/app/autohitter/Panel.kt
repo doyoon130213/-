@@ -325,16 +325,18 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.seek("색 허용 범위", 0, 150, { "$it" }, { cfg.tol }) { cfg.tol = it }
         a.seek("움직임 기준 (낮을수록 민감)", 5, 120, { "$it" }, { cfg.motionThresh }) { cfg.motionThresh = it }
         a.seek("공 최소 크기", 2, 400, { "${it}px" }, { cfg.minD }) { cfg.minD = it }
-        a.seek("공 최대 크기", 4, 800, { "${it}px" }, { cfg.maxD }) { cfg.maxD = it }
+        a.seek("공 최대 크기 (0=자동)", 0, 800, { if (it == 0) "자동" else "${it}px" }, { cfg.maxD }) { cfg.maxD = it }
 
         a.label("노란 원 (공이 들어올 자리 표시)")
         a.toggle("노란 원에 공이 올 때 탭", { cfg.useMarker }) { cfg.useMarker = it }
         a.toggle("노란 원 자리를 탭", { cfg.tapMarker }) { cfg.tapMarker = it }
 
-        a.label("노란 원이 없을 때 언제 탭할까")
-        a.seg(listOf("지점에 도착", "공이 커지면"), { if (cfg.sizeMode) 1 else 0 }) { cfg.sizeMode = it == 1 }
-        a.seek("타격 지점 범위", 5, 800, { "${it}px" }, { cfg.radius }) { cfg.radius = it }
-        a.seek("목표 공 크기 (커지면)", 5, 800, { "${it}px" }, { cfg.target }) { cfg.target = it }
+        a.label("언제 탭할까")
+        a.seg(listOf("공이 커지면", "지점에 도착"), { if (cfg.sizeMode) 0 else 1 }) { cfg.sizeMode = it == 0 }
+        a.seek("도착할 때 공 지름 (0=자동)", 0, 800, {
+            if (it == 0) "자동(${(minOf(svc.screenW, svc.screenH) * Cfg.AUTO_TARGET).toInt()}px)" else "${it}px"
+        }, { cfg.target }) { cfg.target = it }
+        a.seek("타격 지점 범위 (지점에 도착)", 5, 800, { "${it}px" }, { cfg.radius }) { cfg.radius = it }
         a.toggle("휘는 공 궤적 예측", { cfg.curve }) { cfg.curve = it }
 
         a.label("탭")
@@ -389,7 +391,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private fun nextStep(): Pair<String, Int> = when {
         svc.learning || svc.editMode() == GuideView.LEARN -> "공을 찾는 중… 공을 날아오게 하세요" to green
         TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
-        !cfg.hasRegion() && !cfg.ballSet -> "① '감지 영역'으로 공이 오는 곳을 그려요" to warn
+        !cfg.hasRegion() -> "① '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
         !cfg.ballSet && !cfg.motion -> "② '공 자동 인식'으로 공을 알려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
@@ -426,7 +428,8 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         if (panelView == null) return
         val st = if (svc.active) "● 작동 중" else "○ 대기"
         val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
-        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps} · ${svc.fps.toInt()}fps"
+        val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
+        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
         val (msg, color) = nextStep()
         if (hintTv.text.toString() != msg) {
             hintTv.text = msg

@@ -4,6 +4,11 @@ import android.content.Context
 
 /** 설정값. 좌표·크기는 실제 화면 픽셀 기준. */
 class Cfg(ctx: Context) {
+    companion object {
+        /** 자동일 때 '공이 도착한 크기' = 화면 짧은 변의 6.3% (KBO 타격 게임 화면에서 잰 값) */
+        const val AUTO_TARGET = 0.063f
+    }
+
     private val sp = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
 
     @Volatile var regL = sp.getInt("regL", -1)
@@ -16,20 +21,20 @@ class Cfg(ctx: Context) {
     @Volatile var color = sp.getInt("color", 0xFFFFFF)
     @Volatile var tol = sp.getInt("tol", 40)
     @Volatile var motionThresh = sp.getInt("motionThresh", 30)
-    @Volatile var minD = sp.getInt("minD", 4)
-    @Volatile var maxD = sp.getInt("maxD", 160)
-    @Volatile var sizeMode = sp.getBoolean("sizeMode", false)
+    @Volatile var minD = sp.getInt("minD", 3)
+    @Volatile var maxD = sp.getInt("maxD", 0)        // 0 = 자동
+    @Volatile var sizeMode = sp.getBoolean("sizeMode", true) // 공이 커지면(다가오는 공)
     @Volatile var radius = sp.getInt("radius", 150)
-    @Volatile var target = sp.getInt("target", 120)
+    @Volatile var target = sp.getInt("target", 0)    // 0 = 자동
     @Volatile var curve = sp.getBoolean("curve", true)
-    @Volatile var offset = sp.getInt("offset", 30)
-    @Volatile var cooldown = sp.getInt("cooldown", 300)
+    @Volatile var offset = sp.getInt("offset", 45)
+    @Volatile var cooldown = sp.getInt("cooldown", 800)
     @Volatile var hold = sp.getInt("hold", 20)
     @Volatile var guide = sp.getBoolean("guide", true)
     @Volatile var moveOnly = sp.getBoolean("moveOnly", true)   // 움직이는 것만 공으로
     @Volatile var useMarker = sp.getBoolean("useMarker", true) // 노란 원(공 올 자리) 쓰기
     @Volatile var tapMarker = sp.getBoolean("tapMarker", true) // 노란 원 자리를 탭
-    @Volatile var ballSet = sp.getBoolean("ballSet", false)   // 공을 알려 줬는지
+    @Volatile var ballSet = sp.getBoolean("ballSet", true)    // 공을 알려 줬는지(기본: 흰 공)
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -37,16 +42,19 @@ class Cfg(ctx: Context) {
 
     /** 위치 말고 인식·타이밍 설정만 기본값으로 */
     fun resetTuning() {
-        motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 4; maxD = 160; sizeMode = false
-        radius = 150; target = 120; curve = true; offset = 30; cooldown = 300; hold = 20; guide = true
+        motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 3; maxD = 0; sizeMode = true
+        radius = 150; target = 0; curve = true; offset = 45; cooldown = 800; hold = 20; guide = true
+        color = 0xFFFFFF; ballSet = true
         save()
     }
 
     init {
-        // 1.3 업데이트: 예전 버전에서 맞춰 둔 타이밍 보정은 새 예측 방식과 맞지 않아 다시 시작한다.
-        if (sp.getInt("ver", 0) < 4) {
-            offset = 30; useMarker = true; tapMarker = true
-            sp.edit().putInt("ver", 4).apply()
+        // 1.4 업데이트: 공 인식 방식이 바뀌어 인식·타이밍 값을 새로 시작한다(영역·지점은 그대로).
+        if (sp.getInt("ver", 0) < 5) {
+            motion = false; moveOnly = true; color = 0xFFFFFF; tol = 40; motionThresh = 30
+            minD = 3; maxD = 0; sizeMode = true; target = 0; offset = 45; cooldown = 800
+            useMarker = true; tapMarker = true; ballSet = true
+            sp.edit().putInt("ver", 5).apply()
             save()
         }
     }

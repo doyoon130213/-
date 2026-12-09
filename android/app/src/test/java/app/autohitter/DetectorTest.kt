@@ -326,4 +326,51 @@ class DetectorTest {
         assertNotNull(pred)
         assertEquals(arrive, pred!!, 0.02)
     }
+
+    /**
+     * 잔상으로 길쭉해진 흰 공이 다가오고, 그 옆에서 흰 유니폼(사각형)이 크기를 바꾸며 움직인다.
+     * 엔진은 공이 도착 크기가 되는 순간에 한 번만 탭해야 한다.
+     */
+    @Test
+    fun engineHitsBlurredApproachingBall() {
+        val w = 300; val h = 400
+        val arrive = 1.0 + 0.45
+        val cfg = EngineCfg(
+            find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 60f),
+            sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
+            useMarker = true, tapMarker = true, curve = true, offset = 0.0, cooldown = 0.8, unit = 300f,
+        )
+        fun ball(t: Double): DoubleArray? {
+            val k = (t - 1.0) / 0.45
+            if (k < 0) return null
+            val z = 7.0 - 6.0 * k
+            if (z < 0.6) return null
+            val x = 60.0 * 7 + (-30.0 - 60.0 * 7) * k
+            val y = -40.0 * 7 + (20.0 + 40.0 * 7) * k
+            return doubleArrayOf(150 + x / z, 200 + y / z, 20 / z)
+        }
+        for (fps in listOf(20.0, 30.0, 60.0)) {
+            val eng = Engine()
+            val taps = ArrayList<Double>()
+            var t = 0.0
+            while (t < 2.5) {
+                val px = IntArray(w * h) { 0xFF302820.toInt() }
+                // 유니폼: 크기와 위치가 바뀌는 흰 사각형
+                val uw = (30 + 20 * kotlin.math.sin(t * 7)).toInt(); val ux = 40 + (t * 30).toInt()
+                for (y in 250 until 330) for (x in ux until ux + uw) px[y * w + x] = 0xFFE6E6E6.toInt()
+                // 공: 직전 1/60초 동안의 위치를 겹쳐 그린다(잔상)
+                for (q in 0 until 5) {
+                    val b = ball(t - q / 240.0) ?: continue
+                    for (y in (b[1] - b[2]).toInt()..(b[1] + b[2]).toInt()) for (x in (b[0] - b[2]).toInt()..(b[0] + b[2]).toInt()) {
+                        if (x !in 0 until w || y !in 0 until h) continue
+                        if ((x - b[0]) * (x - b[0]) + (y - b[1]) * (y - b[1]) <= b[2] * b[2]) px[y * w + x] = 0xFFFAFAFA.toInt()
+                    }
+                }
+                eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)?.let { taps.add(it.at) }
+                t += 1 / fps
+            }
+            assertEquals("fps=$fps taps=$taps", 1, taps.size)
+            assertEquals("fps=$fps", arrive, taps[0], 0.03)
+        }
+    }
 }

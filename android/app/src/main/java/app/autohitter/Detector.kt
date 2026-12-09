@@ -4,9 +4,10 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.min
 
-/** 공 하나의 위치(중심)와 반지름. */
-data class Ball(val x: Float, val y: Float, val r: Float)
+/** 공 하나의 위치(중심)와 반지름. a = 덩어리 넓이(픽셀 수, 모르면 0) */
+data class Ball(val x: Float, val y: Float, val r: Float, val a: Float = 0f)
 
 /** 인식 설정. 크기 값은 모두 캡처 프레임 픽셀 기준이다. */
 data class DetectParams(
@@ -21,6 +22,26 @@ data class DetectParams(
     val brightOnly: Boolean = false,  // 움직이는 것 중 가장 밝은 부분만 남긴다(흰 공 찾기용)
     val minFill: Float = 0.35f,       // 사각형 안을 이만큼은 채워야 덩어리로 인정
 )
+
+/** 공 찾기 설정(v1.4). 크기는 캡처 프레임 픽셀 기준. */
+data class FindParams(
+    val mode: Int,           // WHITE: 흰 공, COLOR: 지정한 색, MOTION: 움직이는 것 아무거나
+    val color: Int,          // 0xRRGGBB (COLOR일 때)
+    val tol: Int,
+    val motionThresh: Int,
+    val minD: Float,
+    val maxD: Float,
+    val moveOnly: Boolean = true,
+) {
+    companion object {
+        const val WHITE = 0
+        const val COLOR = 1
+        const val MOTION = 2
+    }
+}
+
+/** 공 후보: 위치·크기(짧은 지름 기준), 픽셀 수, 확실한 부분 비율, 길쭉함, 공다움 점수 */
+data class Cand(val ball: Ball, val count: Int, val seedFrac: Float, val elong: Float, val score: Float)
 
 /**
  * 프레임에서 공을 찾는다.
@@ -148,6 +169,114 @@ class Detector {
         if (!any) return null
         // 글자("4FB" 등)가 가운데를 가려도 되도록 채움 기준을 느슨하게 한다.
         return blobs(rx, ry, rw, rh, DetectParams(false, 0, 0, 0, minD, maxD, minFill = 0.3f), null)
+    }
+
+    /**
+     * 공 후보를 모두 찾는다(v1.4).
+     * 공은 날아오면서 잔상 때문에 길쭉해지고 실밥 때문에 군데군데 끊기므로,
+     *  - '확실한 곳'(씨앗: 하얗게 빛나는 곳)에서 출발해 '그럴듯한 곳'(움직이는 밝은 곳)까지 넓혀 덩어리를 만들고,
+     *  - 모양은 타원으로 재서 짧은 지름을 공 지름으로 본다(잔상은 긴 쪽으로만 늘어난다).
+     * 점수가 높은(공다운) 순서로 돌려준다.
+     */
+    fun findBalls(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, p: FindParams, maxOut: Int = 8): List<Cand> {
+        if (rw <= 0 || rh <= 0) return emptyList()
+        val n = rw * rh
+        if (mask.size < n) { mask = ByteArray(n); queue = IntArray(n) }
+        val needMotion = p.mode == FindParams.MOTION || p.moveOnly
+        if (needMotion) {
+            if (!motionMask(px, stride, rx, ry, rw, rh, p.motionThresh)) return emptyList()
+        }
+        val tr = (p.color shr 16) and 255
+        val tg = (p.color shr 8) and 255
+        val tb = p.color and 255
+        val tol2 = p.tol * 2
+        var anySeed = false
+        var m = 0
+        for (y in 0 until rh) {
+            var i = (ry + y) * stride + rx
+            for (x in 0 until rw) {
+                val v = px[i++]
+                val mov = !needMotion || mask[m].toInt() == 1
+                var out = 0
+                if (mov) {
+                    val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
+                    when (p.mode) {
+                        FindParams.WHITE -> {
+                            val lo = minOf(r, g, b); val hi = maxOf(r, g, b)
+                            val yellow = r - b > 70 && g - b > 50
+                            if (lo >= 190 && hi - lo <= 50) out = 2
+                            else if (hi >= 140 && !yellow) out = 1
+                        }
+                        FindParams.COLOR -> {
+                            val dr = abs(r - tr); val dg = abs(g - tg); val db = abs(b - tb)
+                            if (dr <= p.tol && dg <= p.tol && db <= p.tol) out = 2
+                            else if (dr <= tol2 && dg <= tol2 && db <= tol2) out = 1
+                        }
+                        else -> out = 2
+                    }
+                }
+                mask[m++] = out.toByte()
+                if (out == 2) anySeed = true
+            }
+        }
+        if (!anySeed) return emptyList()
+        val res = ArrayList<Cand>()
+        for (s in 0 until n) {
+            if (mask[s].toInt() != 2) continue
+            var head = 0; var tail = 0
+            queue[tail++] = s
+            mask[s] = 3
+            var minX = Int.MAX_VALUE; var maxX = -1; var minY = Int.MAX_VALUE; var maxY = -1
+            var cnt = 0; var seeds = 0
+            var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
+            while (head < tail) {
+                val c = queue[head++]
+                val cx = c % rw; val cy = c / rw
+                cnt++
+                sx += cx; sy += cy; sxx += cx.toDouble() * cx; syy += cy.toDouble() * cy; sxy += cx.toDouble() * cy
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                // 8방향으로 넓힌다(실밥 같은 가는 틈을 건너도록)
+                for (dy in -1..1) {
+                    val yy = cy + dy
+                    if (yy < 0 || yy >= rh) continue
+                    for (dx in -1..1) {
+                        val xx = cx + dx
+                        if (xx < 0 || xx >= rw) continue
+                        val k = yy * rw + xx
+                        val mv = mask[k].toInt()
+                        if (mv == 1 || mv == 2) {
+                            if (mv == 2) seeds++
+                            mask[k] = 3
+                            queue[tail++] = k
+                        }
+                    }
+                }
+            }
+            seeds++ // 시작점
+            val bw = maxX - minX + 1; val bh = maxY - minY + 1
+            val mx = sx / cnt; val my = sy / cnt
+            val cxx = sxx / cnt - mx * mx + 1.0 / 12
+            val cyy = syy / cnt - my * my + 1.0 / 12
+            val cxy = sxy / cnt - mx * my
+            val tr2 = (cxx + cyy) / 2
+            val det = kotlin.math.sqrt(max(0.0, (cxx - cyy) * (cxx - cyy) / 4 + cxy * cxy))
+            val l1 = tr2 + det; val l2 = max(1e-6, tr2 - det)
+            val major = 4 * kotlin.math.sqrt(l1)
+            val minor = 4 * kotlin.math.sqrt(l2)
+            val small = cnt < 16
+            val d = if (small) max(bw, bh).toDouble() else minor
+            if (d < p.minD || d > p.maxD) continue
+            val elong = if (small) max(bw, bh).toDouble() / min(bw, bh) else major / minor
+            val ellFill = if (small) 1.0 else cnt / (Math.PI / 4 * major * minor)
+            if (elong > 3.2) continue
+            if (!small && (ellFill < 0.55 || ellFill > 1.5)) continue
+            val seedFrac = seeds.toDouble() / cnt
+            val score = -abs(ln(ellFill)) * 2 - ln(elong) * 0.7 + seedFrac
+            res.add(Cand(Ball((rx + mx).toFloat(), (ry + my).toFloat(), (d / 2).toFloat(), cnt.toFloat()), cnt, seedFrac.toFloat(), elong.toFloat(), score.toFloat()))
+        }
+        res.sortByDescending { it.score }
+        return if (res.size > maxOut) res.subList(0, maxOut) else res
     }
 
     /** 덩어리를 찾아 크기·모양이 공 같은 것 중 하나를 고른다. */
@@ -299,6 +428,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     private val xs = ArrayDeque<Double>()
     private val ys = ArrayDeque<Double>()
     private val rs = ArrayDeque<Double>()
+    private val areas = ArrayDeque<Double>()
 
     val size get() = ts.size
     /** 궤적을 처음부터 다시 시작한 횟수 */
@@ -307,7 +437,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
 
     fun reset() {
         if (ts.isNotEmpty()) resets++
-        ts.clear(); xs.clear(); ys.clear(); rs.clear()
+        ts.clear(); xs.clear(); ys.clear(); rs.clear(); areas.clear()
     }
 
     /** 현재 속력 (px/s). 점이 3개 미만이면 0. */
@@ -331,9 +461,9 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             val step = hypot(xs.last() - xs[xs.size - 2], ys.last() - ys[ys.size - 2])
             if (err > max(5.0 * b.r, 2 * step + 20)) reset()
         }
-        ts.addLast(t); xs.addLast(b.x.toDouble()); ys.addLast(b.y.toDouble()); rs.addLast(b.r.toDouble())
+        ts.addLast(t); xs.addLast(b.x.toDouble()); ys.addLast(b.y.toDouble()); rs.addLast(b.r.toDouble()); areas.addLast(b.a.toDouble())
         if (ts.size > keep) {
-            ts.removeFirst(); xs.removeFirst(); ys.removeFirst(); rs.removeFirst()
+            ts.removeFirst(); xs.removeFirst(); ys.removeFirst(); rs.removeFirst(); areas.removeFirst()
         }
     }
 
@@ -397,6 +527,60 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         if (bestD > radius) return null
         if (bestS > end - 0.002) return null
         return t0 + bestS
+    }
+
+    /** 마지막으로 본 시각 */
+    fun lastT(): Double = if (ts.isEmpty()) -1.0 else ts.last()
+
+    /** t초에 공이 있을 것 같은 곳(최근 두 점으로 이어 본다) */
+    fun expect(t: Double): Ball? {
+        if (ts.isEmpty()) return null
+        val n = ts.size
+        if (n < 2) return last()
+        val dt = ts[n - 1] - ts[n - 2]
+        if (dt <= 0) return last()
+        val k = (t - ts[n - 1]) / dt
+        // 아주 작은 공은 크기 측정이 들쭉날쭉해서 커지는 비율을 믿지 않는다
+        val g = if (rs[n - 2] >= 3) (rs[n - 1] / rs[n - 2]).coerceIn(0.7, 1.6) else 1.0
+        return Ball(
+            (xs[n - 1] + (xs[n - 1] - xs[n - 2]) * k).toFloat(),
+            (ys[n - 1] + (ys[n - 1] - ys[n - 2]) * k).toFloat(),
+            (rs[n - 1] * Math.pow(g, k.coerceIn(0.0, 3.0))).toFloat(),
+        )
+    }
+
+    /**
+     * 다가오는 정도: 1초에 공이 몇 배씩 커지는지에 해당하는 값(1/r 직선의 기울기 / 지금 값).
+     * 0보다 크면 커지는 중. 점이 3개 미만이면 0.
+     */
+    fun approach(): Double {
+        if (ts.size < 3) return 0.0
+        val c = fit(ArrayDeque(rs.map { 1.0 / max(it, 0.5) }), 1, rs.map { it * it })
+        return if (c[0] > 0) -c[1] / c[0] else 0.0
+    }
+
+    /** 1/r 직선에서 벗어난 정도(상대 오차의 평균). 작을수록 '곧게 다가오는 공'답다. */
+    fun sizeFitErr(): Double {
+        if (ts.size < 3) return 1.0
+        val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
+        val c = fit(inv, 1, rs.map { it * it })
+        val t0 = ts.last()
+        var e = 0.0
+        for (i in ts.indices) e += abs(ev(c, ts[i] - t0) - inv[i]) / inv[i]
+        return e / ts.size
+    }
+
+    /** 처음 본 뒤로 지난 시간 */
+    fun span(): Double = if (ts.size < 2) 0.0 else ts.last() - ts.first()
+
+    fun maxR(): Double = rs.maxOrNull() ?: 0.0
+
+    /** 처음 대비 지금 넓이 비율(넓이를 모르면 0) */
+    fun areaGrowth(): Double =
+        if (areas.size < 2 || areas.first() <= 0 || areas.last() <= 0) 0.0 else areas.last() / areas.first()
+
+    override fun toString(): String = ts.indices.joinToString(" ") {
+        "t%.3f(%.0f,%.0f r%.1f)".format(ts[it], xs[it], ys[it], rs[it])
     }
 
     /** 처음 대비 지금 공 크기 비율 */
