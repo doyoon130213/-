@@ -460,8 +460,9 @@ class CaptureService : Service() {
             "${fps.toInt()}fps · 타이밍 ${c.offset}ms · 쉬는 시간 ${c.cooldown}ms · 마지막 탭 기준: ${engine.lastHow.ifEmpty { "-" }}",
             "볼 거르기: ${if (c.skipBall) "볼 전부" else if (c.skipLow) "낮은 볼만" else "끔"} · 존 ${if (c.hasZone()) "있음(여유 ${c.zoneMargin}px)" else "없음"} · 판정: ${engine.lastCall.ifEmpty { "-" }} · 거른 볼 ${engine.takes}개",
             "마지막 공: ${engine.pitchInfo.ifEmpty { "-" }}",
+            "계산: ${engine.lastDbg.ifEmpty { "-" }}",
             "배운 도착 크기 ${engine.sizes.size}개 · 노란원 대비 ${k}배 · 화면 ${screenW}x$screenH · 캡처 ${fw}x$fh",
-            "초록=공으로 본 것  회색=공 후보  노랑=노란 원  주황+=목표  보라=스트라이크 존  빨간 테두리=탭 순간",
+            "초록=공으로 본 것  회색=공 후보  노랑=노란 원  주황+=목표  보라=스트라이크 존  하늘색=예측 궤적  빨간 테두리=탭 순간",
         )
     }
 

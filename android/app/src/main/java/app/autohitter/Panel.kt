@@ -351,7 +351,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             if (it == 0) "자동(${(minOf(svc.screenW, svc.screenH) * Cfg.AUTO_TARGET).toInt()}px)" else "${it}px"
         }, { cfg.target }) { cfg.target = it }
         a.seek("타격 지점 범위 (지점에 도착)", 5, 800, { "${it}px" }, { cfg.radius }) { cfg.radius = it }
-        a.toggle("휘는 공 궤적 예측", { cfg.curve }) { cfg.curve = it }
+        a.toggle("휘는 공 계산 (곡선 궤적)", { cfg.curve }) { cfg.curve = it }
 
         a.label("볼 거르기")
         a.seek("존 여유 (+면 넓게, −면 좁게)", -60, 60, { if (it > 0) "+${it}px" else "${it}px" }, { cfg.zoneMargin }) { cfg.zoneMargin = it }

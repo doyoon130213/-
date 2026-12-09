@@ -555,6 +555,153 @@ class DetectorTest {
         }
     }
 
+    /**
+     * 3D에서 크게 휘는 공. 투수 손(150, 120)에서 출발해 dur초 뒤 (ax, ay)에 반지름 ar로 도착한다(원근, 깊이 7 → 1).
+     * 옆(bx)·아래(by)로 휘는 양은 s^pw를 따른다: pw 2 = 일정하게 휨(회전·중력), 3 = 늦게 확 꺾임.
+     * 노란 원은 게임처럼 도착할 때 공보다 작게(÷1.25) 그린다.
+     */
+    private data class Curvy(val ax: Double, val ay: Double, val ar: Double, val bx: Double, val by: Double, val pw: Double, val dur: Double)
+
+    private fun runCurvy(pitches: List<Curvy>, fps: Double, useMarker: Boolean = true, zone: Zone? = null, skipBall: Boolean = false): GhostRun {
+        val w = 300; val h = 400
+        val cfg = EngineCfg(
+            find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
+            sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
+            useMarker = useMarker, tapMarker = true, curve = true, offset = 0.15, cooldown = 0.8, unit = 300f,
+            zone = zone, skipBall = skipBall,
+        )
+        val eng = Engine()
+        val rec = Recorder()
+        val taps = ArrayList<TapPlan>()
+        var t = 0.0
+        while (t < GHOST_CYC * pitches.size) {
+            val k = (t / GHOST_CYC).toInt()
+            val pc = pitches[k]
+            val lt = t - k * GHOST_CYC
+            val px = IntArray(w * h) { 0xFF302820.toInt() }
+            fun disk(cx: Double, cy: Double, r: Double, c: Int) {
+                for (y in (cy - r).toInt()..(cy + r).toInt() + 1) for (x in (cx - r).toInt()..(cx + r).toInt() + 1) {
+                    if (x !in 0 until w || y !in 0 until h) continue
+                    if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
+                }
+            }
+            if (lt in 0.3..1.0) disk(pc.ax, pc.ay, pc.ar / 1.25, 0xFF2ABCE0.toInt())
+            val s = (lt - 1.0) / pc.dur
+            if (s >= 0) {
+                val z = 7.0 - 6.0 * s
+                if (z > 0.6) {
+                    val sx = (pc.ax - 150 - pc.bx) * s + pc.bx * Math.pow(s, pc.pw)
+                    val sy = (pc.ay - 120 - pc.by) * s + pc.by * Math.pow(s, pc.pw)
+                    disk(150 + sx / z, 120 + sy / z, pc.ar / z, 0xFFFAFAFA.toInt())
+                }
+            }
+            val plan = eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)
+            plan?.let { taps.add(it) }
+            rec.add(px, w, 0, 0, w, h, t, eng, plan)
+            t += 1 / fps
+        }
+        return GhostRun(taps, eng, rec)
+    }
+
+    /**
+     * 크게 휘는 공(1.9): 꺾이기 전 궤적은 노란 원을 한참 비껴가지만, 노란 원을 지나는 곡선을 계산해 제때 친다.
+     * 빠른 공(0.35초)은 크기로만 잡으려고 공이 커지길 기다리면 늦는다.
+     */
+    @Test
+    fun engineHitsHeavyCurves() {
+        val ps = listOf(
+            Curvy(110.0, 260.0, 24.0, 120.0, 0.0, 2.0, 0.35),    // 빠른 슬라이더: 오른쪽으로 가다 왼쪽으로 크게 꺾임
+            Curvy(190.0, 290.0, 20.0, -130.0, 60.0, 2.0, 0.35),  // 빠르게 꺾이며 떨어짐
+            Curvy(150.0, 240.0, 22.0, 0.0, 140.0, 2.0, 0.45),    // 크게 떨어지는 커브
+            Curvy(170.0, 280.0, 22.0, -100.0, 80.0, 3.0, 0.45),  // 늦게 확 꺾이는 공
+        )
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runCurvy(ps, fps)
+            assertEquals("fps=$fps taps=${r.taps}", ps.size, r.taps.size)
+            for ((i, tp) in r.taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.0 + ps[i].dur - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /** 휘는 궤적 계산: 곧은 공은 1차, 일정하게 휘는 공은 2차로 보고, 휜 궤적으로 도착 자리를 맞힌다. */
+    @Test
+    fun curveFitFollowsBreak() {
+        val rnd = Random(5)
+        // 돌려주는 값: 궤적, 공이 도착 크기(24)가 되는 순간(마지막으로 본 때부터 초)
+        fun fit(bx: Double): Pair<CurveFit, Double> {
+            val ts = ArrayList<Double>(); val xs = ArrayList<Double>(); val ys = ArrayList<Double>(); val rs = ArrayList<Double>()
+            var t = 0.0
+            while (t <= 0.45 * 0.75) { // 도착 0.45초 중 75%까지 본다
+                val s = t / 0.45
+                val z = 7.0 - 6.0 * s
+                ts.add(t)
+                xs.add(150 + ((110 - 150 - bx) * s + bx * s * s) / z + rnd.nextDouble(-0.4, 0.4))
+                ys.add(120 + (260 - 120) * s / z + rnd.nextDouble(-0.4, 0.4))
+                rs.add(24 / z + rnd.nextDouble(-0.2, 0.2))
+                t += 1 / 60.0
+            }
+            val cf = CurveFitter.fit(ts, xs, ys, rs, 3)!!
+            val sArr = cf.p.sAtRadius(24.0)!!
+            assertEquals(0.45 - ts.last(), sArr, 0.015) // 크기로 잡은 도착 순간
+            return cf to sArr
+        }
+        val (straight, s0) = fit(0.0)
+        assertEquals(1, straight.deg)
+        assertEquals(110.0, straight.p.x(s0), 4.0)
+        assertEquals(260.0, straight.p.y(s0), 4.0)
+        val (curve, s1) = fit(150.0)
+        assertEquals(2, curve.deg)
+        assertEquals(110.0, curve.p.x(s1), 4.0)
+        assertEquals(260.0, curve.p.y(s1), 4.0)
+        // 곧게 이어 보면 도착 자리를 한참 빗나간다
+        val line = curve.all.first { it.deg == 1 }.p
+        assertTrue("곧게 본 도착 x=${line.x(s1)}", abs(line.x(s1) - 110.0) > 30)
+        // 곧은 궤적은 그럴듯하지 않으니 도착 자리 오차를 키우지 않는다
+        assertTrue("spread=${curve.spread(s1)}", curve.spread(s1) < 10)
+    }
+
+    /** 기록에 예측한 휜 궤적이 남는다: 끝이 도착 자리(노란 원)이고, 곧은 선에서 크게 벗어난다. */
+    @Test
+    fun recordsCurvedPath() {
+        val pc = Curvy(110.0, 260.0, 24.0, 120.0, 0.0, 2.0, 0.45)
+        val r = runCurvy(listOf(pc), 60.0)
+        assertEquals(1, r.taps.size)
+        assertTrue(r.taps[0].how, r.taps[0].how.contains("휨"))
+        val shot = r.rec.forSave(10.0).last { it.tap != null }
+        assertTrue(shot.info, shot.info.contains("휨"))
+        val path = shot.path
+        assertNotNull(path)
+        val n = path!!.size / 2
+        assertEquals(pc.ax, path[n * 2 - 2].toDouble(), 8.0)
+        assertEquals(pc.ay, path[n * 2 - 1].toDouble(), 8.0)
+        val x0 = path[0].toDouble(); val y0 = path[1].toDouble()
+        val x1 = path[n * 2 - 2].toDouble(); val y1 = path[n * 2 - 1].toDouble()
+        val len = kotlin.math.hypot(x1 - x0, y1 - y0)
+        val dev = (1 until n - 1).maxOf { abs((path[it * 2] - x0) * (y1 - y0) - (path[it * 2 + 1] - y0) * (x1 - x0)) / len }
+        assertTrue("휜 정도 $dev", dev > 8)
+        assertTrue(r.eng.lastDbg.isNotEmpty())
+    }
+
+    /**
+     * 노란 원이 없을 때 볼 판정: 처음엔 오른쪽(존 안쪽)으로 가다가 크게 꺾여 존 왼쪽으로 빠지는 공.
+     * 휜 궤적으로 도착 자리를 내다봐 볼로 보고 치지 않는다. 휘어도 존 안으로 들어오는 공은 친다.
+     */
+    @Test
+    fun skipsBreakingBallWithoutMarker() {
+        val zone = Zone(130f, 180f, 250f, 330f)
+        val ps = listOf(
+            Curvy(80.0, 260.0, 22.0, -150.0, 0.0, 2.0, 0.6),  // 존 왼쪽으로 빠지는 커브
+            Curvy(190.0, 260.0, 22.0, -60.0, 0.0, 2.0, 0.6),  // 휘어도 존 안으로 들어오는 공
+        )
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runCurvy(ps, fps, useMarker = false, zone = zone, skipBall = true)
+            assertEquals("fps=$fps taps=${r.taps.map { it.how }} call=${r.eng.lastCall}", 1, r.taps.size)
+            assertEquals(1, r.eng.takes)
+            assertEquals(1 * GHOST_CYC + 1.6 - 0.15, r.taps[0].at, 0.04)
+        }
+    }
+
     companion object {
         const val GHOST_CYC = 2.0
         // (도착 x, 도착 y, 도착 반지름): 반지름이 코스마다 다르다

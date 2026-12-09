@@ -164,6 +164,10 @@ class Engine {
     var zone: Zone? = null; private set                         // 지금 쓰는 스트라이크 존(기록용)
     @Volatile var lastCall: String = ""; private set            // 마지막 공 판정('낮은 볼 · 안 침' 등)
     @Volatile var takes = 0; private set                        // 볼이라서 안 친 공 수
+    @Volatile var planNote: String = ""; private set            // 아직 칠 때를 못 정한 이유(문제 찾기용)
+    var pathNow: FloatArray? = null; private set                // 이번 프레임에 예측한 궤적(x, y 쌍, 기록용)
+    var planDbg: String = ""; private set                       // 이번 프레임의 계산 값(문제 찾기용)
+    @Volatile var lastDbg: String = ""; private set             // 마지막으로 치거나 거른 공의 계산 값(기록용)
 
     fun reset() {
         det.reset()
@@ -191,6 +195,9 @@ class Engine {
         target = g ?: h
         markerSeen = target != null
 
+        pathNow = null
+        planDbg = ""
+        planNote = ""
         cands = det.findBalls(px, stride, rx, ry, rw, rh, c.find)
         associate(cands, ts, c)
 
@@ -206,7 +213,8 @@ class Engine {
         if (cur == null) return null
         val plan = if (c.sizeMode) planApproach(cur, g, h, c) else plan2D(cur, target, c)
         pitchInfo = "공 ${cur.size}번 봄 · 지름 ${(cur.maxR() * 2).toInt()}px" +
-            (if (plan != null) " · ${plan.why}" else "")
+            (if (plan != null) " · ${plan.why}" else "") +
+            (if (plan != null && plan.bend >= c.unit * 0.02) " · 휨 ${plan.bend.toInt()}px" else "")
         if (!active || plan == null) return null
         if (now < coolUntil) return null
         val at = plan.t - c.offset
@@ -226,6 +234,7 @@ class Engine {
             lastCall = "${call.label} · 안 침 (${plan.where})"
             pitchInfo += " · ${call.label} → 안 침"
             lastHow = plan.why + "·" + call.label
+            lastDbg = planDbg
             coolUntil = plan.t + 0.3
             plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
             ghostTs = -10.0
@@ -247,6 +256,7 @@ class Engine {
         coolUntil = max(max(at, now) + c.cooldown, plan.t + 0.3)
         lastTapTrack = cur.toString()
         lastHow = plan.why
+        lastDbg = planDbg
         // 공이 노란 원 자리에 오는 순간의 크기를 그 자리의 '도착 크기'로 배운다.
         plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
         // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
@@ -283,10 +293,12 @@ class Engine {
     /**
      * t = 도착 시각(초), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름)
      * arr = 공이 도착할 자리와 그때 반지름(x, y, r), where = 그 자리를 무엇으로 알았는지(볼 판정용)
+     * bend = 얼마나 휘는지(px)
      */
     private class Plan(
         val t: Double, val why: String, val learn: DoubleArray? = null,
         val arr: DoubleArray? = null, val where: String = "",
+        val bend: Double = 0.0,
     )
 
     /** 볼 판정. 존이 없거나, 볼을 거르지 않거나, 공이 어디로 올지 모르면 null. */
@@ -303,22 +315,26 @@ class Engine {
      *  - 크기: 공이 도착 크기가 되는 순간. 도착 크기는 이 자리에서 배운 크기 → 노란 원 × 배운 비율 → 노란 원 × 1.25 → 기본값 순.
      *    (노란 원은 도착할 때 공보다 작게 그려진다: 사진에서 노란 원 45px, 도착 직전 공 54px)
      * 둘 다 있으면 각자 얼마나 믿을 만한지(화면 속 빠르기, 커지는 빠르기)로 가중 평균한다.
-     *  - 변화구: 지금 궤적을 이어 봐도 노란 원과 어긋나면(아직 덜 꺾임) 위치는 버리고 크기(깊이)로만 잡는다.
+     *  - 휘는 공(1.9): 궤적을 곧게·일정하게 휨·점점 더 휨 곡선으로 계산한다(CurveFitter). 가장 그럴듯한 곡선이
+     *    노란 원을 비껴가도 다른 곡선이 노란 원을 지나면 그 곡선으로 노란 원에 오는 순간을 잡는다.
+     *  - 변화구: 어느 곡선으로 이어 봐도 노란 원과 어긋나면(아직 덜 꺾임) 위치는 버리고 크기(깊이)로만 잡는다.
      *    공이 옆·아래로 꺾여도 다가오는 깊이는 그대로라서 크기로는 제때 잡힌다.
      */
     private fun planApproach(cur: Tracker, g: Marker?, h: Marker?, c: EngineCfg): Plan? {
-        if (!approaching(cur, g?.r?.toDouble() ?: (c.targetD / 2.0))) return null
+        if (!approaching(cur, g?.r?.toDouble() ?: (c.targetD / 2.0))) return no("다가오는 공 아님")
         // 처음 본 뒤로 1.6배 넘게 커진 것만 믿는다. 진짜 공은 투수 손(아주 작을 때)부터 보이므로
         // 도착 0.15초 전에도 이미 2배쯤 커져 있다. 제자리에서 조금 커지는 투수 몸 등은 여기서 걸러진다.
-        if (cur.growth() < MIN_PLAN_GROWTH) return null
+        if (cur.growth() < MIN_PLAN_GROWTH) return no("덜 커짐")
         // 지금도 계속 커지는 중이어야 한다(커지다 멈춘 것은 공이 아니다).
-        if (cur.recentGrowthRatio() < 0.4) return null
-        val p = cur.persp(c.curve) ?: return cur.predictSize(c.targetD.toDouble())?.let { t ->
+        if (cur.recentGrowthRatio() < 0.4) return no("커지다 멈춤")
+        // 휘는 공 계산: 크기로 깊이(다가오는 빠르기)를 재고, 화면 위치를 곧게·일정하게 휨·점점 더 휨 곡선으로 맞춰 본다.
+        val cf = cur.curveFit(if (c.curve) 3 else 1) ?: return cur.predictSize(c.targetD.toDouble())?.let { t ->
             val pos = g ?: h
             Plan(t, "크기(기본)", arr = pos?.let { doubleArrayOf(it.x.toDouble(), it.y.toDouble(), if (it.solid) it.r.toDouble() else c.targetD / 2.0) }, where = "노란 원")
         }
-        // 궤적이 매끄러워야 한다(이리저리 튀는 잡티 거르기)
-        if (cur.perspPosErr(p) > max(2.5, 0.25 * cur.last()!!.r)) return null
+        val p = cf.p
+        // 궤적이 매끄러워야 한다(이리저리 튀는 잡티 거르기). 휘는 공은 휜 궤적에 대고 잰다.
+        if (cf.rms > max(2.5, 0.25 * cur.last()!!.r)) return no("궤적 들쭉날쭉")
         val end = p.sEnd(1.0)
         val pos = g ?: h
         val u = c.unit.toDouble()
@@ -349,47 +365,70 @@ class Engine {
             learned != null -> { rRef = learned * u; relSig = 0.12; sizeWhy = "배운크기" }
             else -> { rRef = c.targetD / 2.0; relSig = 0.2; sizeWhy = "기본크기" }
         }
+        // 깊이로 잡은 도착 순간: 공이 도착 크기가 되는 때.
         val sSize = p.sAtRadius(rRef)?.takeIf { it > -0.25 && it < end }
+        // 그 시각의 오차: 도착 크기를 잘못 알았을 때 + 크기 재기가 흔들릴 때
+        fun sdSize(at: Double) = hypot(relSig / max(p.growth(at), 0.5), cf.sdDepth(at))
 
-        // 노란 원 자리에 오는 순간(화면에서 실제로 그쪽으로 움직이는 공일 때만)
+        // 노란 원 자리에 오는 순간(화면에서 실제로 그쪽으로 움직이는 공일 때만). 휘는 공은 휜 궤적으로 따라간다.
+        // 고른 궤적이 노란 원을 비껴가면 다른 차수로 본 궤적 중 노란 원을 지나는 것을 쓴다.
+        // 노란 원은 공이 도착할 자리라서 그 자리를 지나는 곡선이 맞는 곡선이다
+        // (이제 막 꺾이기 시작한 공은 아직 덜 휘어 보여서 곧은 궤적이 더 그럴듯해 보이지만, 그 궤적은 노란 원을 비껴간다).
         var sPos: Double? = null
         var posD = Double.MAX_VALUE
-        // 지금 궤적이 노란 원과 어긋나는지(아직 덜 꺾인 변화구일 때 그렇다)
+        var pa = cf.all[0] // 믿는 궤적(노란 원을 지나는 궤적이 있으면 그것)
+        // 궤적이 노란 원과 어긋나는지(아직 덜 꺾인 변화구일 때 그렇다)
         var bends = false
         if (pos != null) {
-            val (s, d) = p.closest(pos.x.toDouble(), pos.y.toDouble(), -0.25, end)
             val gate = max(if (pos.solid) pos.r * 1.5f else pos.r * 0.6f, c.unit * 0.04f).toDouble()
-            // 그 순간 공 크기도 도착 크기쯤이어야 한다(멀리 내다본 궤적이 엉뚱하게 지나가는 것 막기)
-            val rAt = p.r(s)
-            val sizeOk = rAt > rRef * 0.6 && rAt < rRef * 1.8
-            val moving = p.speed(s) >= c.unit * 0.3
-            if (d <= gate && s < end - 0.002 && moving && sizeOk) { sPos = s; posD = d } else if (moving) bends = true
+            for ((i, a) in cf.all.withIndex()) {
+                // 다른 차수의 궤적도 본 위치에는 반듯하게 맞아야 한다
+                if (i > 0 && a.rms > max(2.5, 0.25 * cur.last()!!.r)) continue
+                val q = a.p
+                val (s, d) = q.closest(pos.x.toDouble(), pos.y.toDouble(), -0.25, end)
+                // 그 순간 공 크기도 도착 크기쯤이어야 한다(멀리 내다본 궤적이 엉뚱하게 지나가는 것 막기)
+                val rAt = q.r(s)
+                val sizeOk = rAt > rRef * 0.6 && rAt < rRef * 1.8
+                val moving = q.speed(s) >= c.unit * 0.3
+                if (d <= gate && s < end - 0.002 && moving && sizeOk) { sPos = s; posD = d; pa = a; break }
+                if (i == 0 && moving) bends = true
+            }
+            if (sPos != null) bends = false
         }
+        val q = pa.p
+        val alt = pa !== cf.all[0]
         val posSig = if (pos?.solid == true) max(2.0, 0.08 * pos.r) else max(3.0, 0.25 * (pos?.r ?: 0f))
-        // 변화구는 지금 궤적을 이어 봐도 노란 원을 지나지 않거나(아직 안 꺾임) 엉뚱한 때 지난다.
-        // 위치로 잡은 때가 크기(깊이)로 잡은 때와 너무 다르면 위치는 버리고 크기로만 잡는다.
-        // (깊이는 공이 옆·아래로 꺾여도 그대로라서 변화구도 크기로는 맞게 잡힌다)
+        // 늦게 꺾이는 공은 지금 궤적을 이어 봐도 노란 원을 지나지 않거나(아직 안 꺾임) 엉뚱한 때 지난다.
+        // 위치로 잡은 때가 깊이로 잡은 때와 너무 다르면 위치는 버리고 깊이로만 잡는다.
+        // (깊이는 공이 옆·아래로 꺾여도 그대로라서 꺾이는 공도 깊이로는 맞게 잡힌다)
         if (sPos != null && sSize != null) {
-            val sdP = posSig / max(p.speed(sPos), 1.0)
-            val sdS = relSig / max(p.growth(sSize), 0.5)
-            if (abs(sPos - sSize) > 3 * hypot(sdP, sdS) + 0.015) { sPos = null; bends = true }
+            val sdP = posSig / max(q.speed(sPos), 1.0)
+            if (abs(sPos - sSize) > 3 * hypot(sdP, sdSize(sSize)) + 0.015) { sPos = null; bends = true }
         }
-        // 크기로 잡은 도착 순간에 (지금 궤적을 그대로 이은) 공이 노란 원에서 한참 벗어나 있어도 변화구다
-        if (g != null && sSize != null && hypot(p.x(sSize) - g.x, p.y(sSize) - g.y) > max(g.r * 1.2, c.unit * 0.02)) bends = true
+        // 깊이로 잡은 도착 순간에 (믿는 궤적을 이은) 공이 노란 원에서 한참 벗어나 있어도 꺾이는 공이다
+        if (g != null && sSize != null && hypot(q.x(sSize) - g.x, q.y(sSize) - g.y) > max(g.r * 1.2, c.unit * 0.02)) bends = true
 
         val s = when {
             sPos != null && sSize != null -> {
-                val vp = (posSig / max(p.speed(sPos), 1.0)).let { it * it }
-                val vs = (relSig / max(p.growth(sSize), 0.5)).let { it * it }
+                val vp = (posSig / max(q.speed(sPos), 1.0)).let { it * it }
+                val vs = sdSize(sSize).let { it * it }
                 (sPos / vp + sSize / vs) / (1 / vp + 1 / vs)
             }
             sPos != null -> sPos
             sSize != null -> sSize
-            else -> return null
+            else -> return no("도착 순간 못 셈")
         }
-        // 위치로는 못 잡고 크기로만 잡을 때: 공이 아직 점처럼 작으면 크기 재기가 들쭉날쭉해 예측이 크게 빗나간다
+        pathNow = path(cur, q, s)
+        planDbg = String.format(
+            Locale.US, "%d차%s 벗어남%.1fpx · 위치 %s · 크기 %s(±%.0fms) · 도착 %.0fms 뒤 · 반지름 %.1f/%.1f · 노란원과 %.0fpx",
+            pa.deg, if (alt) "(노란원)" else "", pa.rms,
+            sPos?.let { String.format(Locale.US, "%.0fms", it * 1000) } ?: "-",
+            sSize?.let { String.format(Locale.US, "%.0fms", it * 1000) } ?: "-", sdSize(s) * 1000,
+            s * 1000, cur.last()!!.r, rRef, if (g != null) hypot(q.x(s) - g.x, q.y(s) - g.y) else -1.0,
+        )
+        // 위치로는 못 잡고 깊이로만 잡을 때: 공이 아직 점처럼 작으면 크기 재기가 들쭉날쭉해 예측이 크게 빗나간다
         // (투수 몸 앞에서는 공이 흐려 작게 재진다). 조금 더 커질 때까지 기다린다.
-        //  - 변화구(궤적이 노란 원과 어긋남): 직구보다 느리게 오므로 도착 크기의 30%까지 기다려도 늦지 않다.
+        //  - 꺾이는 공(궤적이 노란 원과 어긋남): 직구보다 느리게 오므로 도착 크기의 30%까지 기다려도 늦지 않다.
         //  - 노란 원이 있는데 위치로 못 잡은 공(화면 정면으로 오는 공): 25%
         //  - 노란 원이 없을 때: 20%
         val minFrac = when {
@@ -397,24 +436,26 @@ class Engine {
             g != null -> MIN_PLAN_FRAC_GHOST
             else -> MIN_PLAN_FRAC
         }
-        if (sPos == null && cur.last()!!.r < rRef * minFrac) return null
-        // 노란 원(진한 원)이 있으면 공이 대략 그쪽으로 와야 한다. 변화구는 마지막에 꺾여 들어오므로 넉넉하게 본다.
-        if (g != null && hypot(p.x(s) - g.x, p.y(s) - g.y) > max(g.r * 6.0, c.unit * 0.15)) return null
+        if (sPos == null && cur.last()!!.r < rRef * minFrac) return no("공이 아직 작음")
+        // 노란 원(진한 원)이 있으면 공이 대략 그쪽으로 와야 한다. 꺾이는 공은 마지막에 들어오므로 넉넉하게 본다.
+        if (g != null && hypot(q.x(s) - g.x, q.y(s) - g.y) > max(g.r * 6.0, c.unit * 0.15)) return no("노란 원과 먼 쪽")
+        val curveWhy = if (pa.deg >= 2) "·휨${pa.deg}차" else ""
         val why = when {
-            sPos != null && sSize != null -> "위치+$sizeWhy"
-            sPos != null -> "위치"
-            bends -> "$sizeWhy·변화구"
-            else -> sizeWhy
+            sPos != null && sSize != null -> "위치+$sizeWhy$curveWhy"
+            sPos != null -> "위치$curveWhy"
+            bends -> "$sizeWhy·변화구$curveWhy"
+            else -> "$sizeWhy$curveWhy"
         }
         // 노란 원 자리를 지나는 순간이 또렷하면(궤적이 노란 원 한가운데를 지나고, 화면에서 빨리 움직이고, 반듯하면)
-        // 그때 공 크기를 배운다. 변화구처럼 궤적이 비껴가는 공에서는 배우지 않는다.
+        // 그때 공 크기를 배운다. 늦게 꺾이는 공(3차, 고른 궤적이 비껴가 다른 차수로 맞춘 공)이나 궤적이 비껴가는 공에서는 배우지 않는다.
         var learn: DoubleArray? = null
-        if (g != null && sPos != null && posD <= g.r * 0.5 && p.speed(sPos) >= c.unit * 0.4 && cur.sizeFitErr() < 0.08) {
-            val rArr = p.r(sPos)
+        if (g != null && sPos != null && !alt && pa.deg <= 2 && posD <= g.r * 0.5 && q.speed(sPos) >= c.unit * 0.4 && cur.sizeFitErr() < 0.08) {
+            val rArr = q.r(sPos)
             if (rArr > g.r * 0.6 && rArr < g.r * 2.5) learn = doubleArrayOf(g.x.toDouble(), g.y.toDouble(), rArr, g.r.toDouble())
         }
-        // 공이 들어올 자리(볼 판정용): 노란 원이 있으면 그 자리(변화구도 노란 원으로 꺾여 들어온다),
-        // 없으면 궤적을 이어 본 도착 순간의 자리. 휘는 공 예측이 켜져 있으면 떨어지는 공도 아래로 이어 본다.
+        // 공이 들어올 자리(볼 판정용): 노란 원이 있으면 그 자리(꺾이는 공도 노란 원으로 들어온다),
+        // 없으면 휜 궤적을 이어 본 도착 순간의 자리. 그럴듯한 다른 차수의 궤적과 도착 자리가 다르면 그만큼 공을 크게 봐서
+        // (확실히 빠질 때만 볼) 애매한 공을 거르지 않는다. 확실히 휘는 공은 곧은 궤적이 그럴듯하지 않아 크게 보지 않는다.
         // 공 크기는 화면에 보이는 진한 노란 원 크기로 본다(노란 원이 흰 네모에 걸치면 스트라이크).
         val arr: DoubleArray
         val where: String
@@ -422,11 +463,42 @@ class Engine {
             arr = doubleArrayOf(pos.x.toDouble(), pos.y.toDouble(), if (pos.solid) pos.r.toDouble() else rRef)
             where = "노란 원"
         } else {
-            arr = doubleArrayOf(p.x(s), p.y(s), max(p.r(s), 1.0))
-            where = "궤적"
+            arr = doubleArrayOf(p.x(s), p.y(s), max(p.r(s), 1.0) + cf.spread(s))
+            where = if (cf.deg >= 2) "휜 궤적" else "궤적"
         }
-        return Plan(p.t0 + s, why, learn, arr, where)
+        return Plan(p.t0 + s, why, learn, arr, where, bend(cur, q, s))
     }
+
+    /** 처음 본 때부터 도착할 때까지 예측한 궤적(기록 사진에 그린다) */
+    private fun path(cur: Tracker, p: Persp, s: Double): FloatArray {
+        val a = cur.firstT() - p.t0
+        val n = 16
+        val out = FloatArray(n * 2)
+        for (i in 0 until n) {
+            val t = a + (s - a) * i / (n - 1)
+            out[i * 2] = p.x(t).toFloat()
+            out[i * 2 + 1] = p.y(t).toFloat()
+        }
+        return out
+    }
+
+    /** 얼마나 휘는지(px): 처음 본 자리와 도착 자리를 이은 직선에서 궤적이 가장 멀리 벗어난 거리 */
+    private fun bend(cur: Tracker, p: Persp, s: Double): Double {
+        val a = cur.firstT() - p.t0
+        val x0 = p.x(a); val y0 = p.y(a)
+        val x1 = p.x(s); val y1 = p.y(s)
+        val len = hypot(x1 - x0, y1 - y0)
+        if (len < 1) return 0.0
+        var m = 0.0
+        for (i in 1 until 15) {
+            val t = a + (s - a) * i / 15
+            val d = abs((p.x(t) - x0) * (y1 - y0) - (p.y(t) - y0) * (x1 - x0)) / len
+            if (d > m) m = d
+        }
+        return m
+    }
+
+    private fun no(why: String): Plan? { planNote = why; return null }
 
     /** 화면에서 지점에 도착하는 공(다가오지 않는 게임용) */
     private fun plan2D(cur: Tracker, mk: Marker?, c: EngineCfg): Plan? {

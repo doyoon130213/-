@@ -613,31 +613,14 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         return t0 + bestS
     }
 
-    /**
-     * 원근 궤적 맞춤 결과. 1/r, x/r, y/r 가 시간에 대해 직선(휘는 공은 x/r, y/r 2차)이라고 보고 맞춘다.
-     * 시간은 마지막 관측 시각(t0)부터 잰 초(s).
-     */
-    fun persp(curve: Boolean): Persp? {
-        if (ts.size < 4) return null
-        val wf = fit(ArrayDeque(rs.map { 1.0 / max(it, 0.5) }), 1, rs.map { it * it * it * it })
-        val t0 = ts.last()
-        val us = ArrayDeque<Double>()
-        val vs = ArrayDeque<Double>()
-        for (i in ts.indices) {
-            val w = ev(wf, ts[i] - t0)
-            if (w <= 0) return null
-            us.addLast(xs[i] * w)
-            vs.addLast(ys[i] * w)
-        }
-        // x/r 의 오차는 작은 공일수록 커서(위치 오차 ÷ r) 큰 공에 무게(r^2)를 준다.
-        val wts = rs.map { it * it }
-        // 휘는 공(2차)은 점이 충분하고 오래 봤을 때만: 짧은 궤적의 2차식은 멀리 내다볼 때 크게 빗나간다.
-        val deg = if (curve && ts.size >= 8 && span() >= 0.15) 2 else 1
-        return Persp(t0, wf, fit(us, deg, wts), fit(vs, deg, wts))
-    }
-
     /** 마지막으로 본 시각 */
     fun lastT(): Double = if (ts.isEmpty()) -1.0 else ts.last()
+
+    /** 처음 본 시각(지금 기억하는 것 중) */
+    fun firstT(): Double = if (ts.isEmpty()) -1.0 else ts.first()
+
+    /** 휘는 공 계산: 크기로 잰 깊이에 화면 위치를 곡선으로 맞춘 궤적(maxDeg: 화면 위치를 몇 차까지 휘게 볼지). 점이 4개 미만이면 null. */
+    fun curveFit(maxDeg: Int): CurveFit? = CurveFitter.fit(ts, xs, ys, rs, maxDeg)
 
     /** t초에 공이 있을 것 같은 곳(최근 두 점으로 이어 본다) */
     fun expect(t: Double): Ball? {
@@ -693,25 +676,6 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         val rec = fit(inv, 1, null, from)
         if (all[1] >= 0) return 0.0
         return rec[1] / all[1]
-    }
-
-    /**
-     * 원근 궤적에서 관측 위치가 벗어난 정도(px, 큰 공에 무게 r^2).
-     * 진짜 공은 매끄럽게 날아와 1~2px 안쪽이고, 이리저리 튀는 잡티는 훨씬 크다.
-     */
-    fun perspPosErr(p: Persp): Double {
-        var e = 0.0
-        var sw = 0.0
-        val t0 = ts.last()
-        for (i in ts.indices) {
-            val s = ts[i] - t0
-            val wt = rs[i] * rs[i]
-            val dx = xs[i] - p.x(s)
-            val dy = ys[i] - p.y(s)
-            e += wt * (dx * dx + dy * dy)
-            sw += wt
-        }
-        return if (sw > 0) kotlin.math.sqrt(e / sw) else 0.0
     }
 
     /** 처음 본 뒤로 지난 시간 */

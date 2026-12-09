@@ -18,7 +18,8 @@ import java.util.Locale
 
 /**
  * 마지막 공 기록을 한 장짜리 그림(프레임을 시간 순으로 바둑판처럼)으로 만들어 사진첩에 저장한다.
- * 칸마다: 탭 시각 기준 시간(ms), 공으로 본 것(초록 원), 공 후보(회색 원), 노란 원(노랑), 목표(주황 +), 스트라이크 존(보라 네모), 탭(빨간 테두리).
+ * 칸마다: 탭 시각 기준 시간(ms), 공으로 본 것(초록 원), 공 후보(회색 원), 노란 원(노랑), 목표(주황 +), 스트라이크 존(보라 네모),
+ * 예측한 궤적(하늘색 선, 끝 = 도착 자리), 아직 안 친 이유(아래 글씨), 탭(빨간 테두리).
  */
 object RecordSheet {
     fun render(shots: List<Recorder.Shot>, header: List<String>): Bitmap {
@@ -38,7 +39,9 @@ object RecordSheet {
         val pTgt = stroke(0xFFFF9A2E.toInt(), 2.5f)
         val pTap = stroke(0xFFFF3B3B.toInt(), 6f)
         val pZone = stroke(0xFFC04DFF.toInt(), 2f)
+        val pPath = stroke(0xFF36D7FF.toInt(), 2.5f)
         val small = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 22f }
+        val noteBg = Paint().apply { color = 0xB0000000.toInt() }
 
         for ((i, s) in pl.sel.withIndex()) {
             val x0 = pl.tileX(i)
@@ -61,7 +64,17 @@ object RecordSheet {
                 val x = pl.sx(i, s, it.x); val y = pl.sy(i, s, it.y); val d = 10f
                 c.drawLine(x - d, y, x + d, y, pTgt); c.drawLine(x, y - d, x, y + d, pTgt)
             }
+            s.path?.let { p ->
+                for (k in 0 until p.size / 2 - 1) {
+                    c.drawLine(pl.sx(i, s, p[k * 2]), pl.sy(i, s, p[k * 2 + 1]), pl.sx(i, s, p[k * 2 + 2]), pl.sy(i, s, p[k * 2 + 3]), pPath)
+                }
+                if (p.size >= 2) c.drawCircle(pl.sx(i, s, p[p.size - 2]), pl.sy(i, s, p[p.size - 1]), 5f, pPath)
+            }
             s.ball?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r) + 5, pBall) }
+            if (s.note.isNotEmpty()) {
+                c.drawRect(x0, y0 + pl.th - 30, x0 + small.measureText(s.note) + 12, y0 + pl.th, noteBg)
+                c.drawText(s.note, x0 + 6, y0 + pl.th - 8, small)
+            }
             c.restore()
             if (s === pl.tapShot) c.drawRect(x0 + 3, y0 + 3, x0 + pl.tw - 3, y0 + pl.th - 3, pTap)
             c.drawText(pl.label(s), x0 + 4, y0 - 8, small)
