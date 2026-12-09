@@ -22,11 +22,13 @@ class Cfg(ctx: Context) {
     @Volatile var radius = sp.getInt("radius", 150)
     @Volatile var target = sp.getInt("target", 120)
     @Volatile var curve = sp.getBoolean("curve", true)
-    @Volatile var offset = sp.getInt("offset", 0)
+    @Volatile var offset = sp.getInt("offset", 30)
     @Volatile var cooldown = sp.getInt("cooldown", 300)
     @Volatile var hold = sp.getInt("hold", 20)
     @Volatile var guide = sp.getBoolean("guide", true)
     @Volatile var moveOnly = sp.getBoolean("moveOnly", true)   // 움직이는 것만 공으로
+    @Volatile var useMarker = sp.getBoolean("useMarker", true) // 노란 원(공 올 자리) 쓰기
+    @Volatile var tapMarker = sp.getBoolean("tapMarker", true) // 노란 원 자리를 탭
     @Volatile var ballSet = sp.getBoolean("ballSet", false)   // 공을 알려 줬는지
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
@@ -35,9 +37,18 @@ class Cfg(ctx: Context) {
 
     /** 위치 말고 인식·타이밍 설정만 기본값으로 */
     fun resetTuning() {
-        motion = false; moveOnly = true; tol = 40; motionThresh = 30; minD = 4; maxD = 160; sizeMode = false
-        radius = 150; target = 120; curve = true; offset = 0; cooldown = 300; hold = 20; guide = true
+        motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 4; maxD = 160; sizeMode = false
+        radius = 150; target = 120; curve = true; offset = 30; cooldown = 300; hold = 20; guide = true
         save()
+    }
+
+    init {
+        // 1.3 업데이트: 예전 버전에서 맞춰 둔 타이밍 보정은 새 예측 방식과 맞지 않아 다시 시작한다.
+        if (sp.getInt("ver", 0) < 4) {
+            offset = 30; useMarker = true; tapMarker = true
+            sp.edit().putInt("ver", 4).apply()
+            save()
+        }
     }
 
     fun hasRegion() = regL >= 0 && regR > regL && regB > regT
@@ -52,6 +63,7 @@ class Cfg(ctx: Context) {
             .putBoolean("sizeMode", sizeMode).putInt("radius", radius).putInt("target", target)
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
+            .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

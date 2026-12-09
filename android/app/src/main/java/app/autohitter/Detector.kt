@@ -18,7 +18,8 @@ data class DetectParams(
     val maxD: Float,         // 공 최대 지름
     val moveOnly: Boolean = false,    // 색 모드에서 움직이는 것만 공으로 본다
     val preferRound: Boolean = false, // 동그란 것만 받고, 단서가 없으면 가장 동그란 것을 고른다
-    val brightOnly: Boolean = false,  // 움직임 모드에서 움직이는 것 중 가장 밝은 부분만 남긴다(흰 공 찾기용)
+    val brightOnly: Boolean = false,  // 움직이는 것 중 가장 밝은 부분만 남긴다(흰 공 찾기용)
+    val minFill: Float = 0.35f,       // 사각형 안을 이만큼은 채워야 덩어리로 인정
 )
 
 /**
@@ -53,6 +54,7 @@ class Detector {
             // 움직임 마스크와 색 마스크가 둘 다 맞는 곳만 남긴다.
             if (!motionMask(px, stride, rx, ry, rw, rh, p.motionThresh)) return null
             colorMask(px, stride, rx, ry, rw, rh, p.color, p.tol, and = true)
+            if (p.brightOnly) keepBrightest(px, stride, rx, ry, rw, rh)
         } else {
             colorMask(px, stride, rx, ry, rw, rh, p.color, p.tol, and = false)
         }
@@ -124,6 +126,30 @@ class Detector {
         return !init
     }
 
+    /**
+     * 노란 원(공이 들어올 자리를 알려 주는 표시)을 찾는다. 반투명해도 되도록 '노란 느낌'으로 판단한다.
+     * 가장 큰 동그란 노란 덩어리의 중심과 반지름.
+     */
+    fun findMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float): Ball? {
+        val n = rw * rh
+        if (mask.size < n) { mask = ByteArray(n); queue = IntArray(n) }
+        var m = 0
+        var any = false
+        for (y in 0 until rh) {
+            var i = (ry + y) * stride + rx
+            for (x in 0 until rw) {
+                val v = px[i++]
+                val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
+                val ok = r > 140 && g > 110 && r - b > 80 && g - b > 60 && abs(r - g) < 70
+                mask[m++] = if (ok) 1 else 0
+                if (ok) any = true
+            }
+        }
+        if (!any) return null
+        // 글자("4FB" 등)가 가운데를 가려도 되도록 채움 기준을 느슨하게 한다.
+        return blobs(rx, ry, rw, rh, DetectParams(false, 0, 0, 0, minD, maxD, minFill = 0.3f), null)
+    }
+
     /** 덩어리를 찾아 크기·모양이 공 같은 것 중 하나를 고른다. */
     private fun blobs(rx: Int, ry: Int, rw: Int, rh: Int, p: DetectParams, hint: Ball?): Ball? {
         var best: Ball? = null
@@ -156,7 +182,7 @@ class Detector {
             val ar = bw.toFloat() / bh
             if (ar < 0.4f || ar > 2.5f) continue
             val fill = count.toFloat() / (bw * bh)
-            if (fill < 0.35f) continue
+            if (fill < p.minFill) continue
             // 동그란 것만: 원은 사각형 안을 약 78.5% 채우고 가로세로가 비슷하다(아주 작은 점은 봐준다).
             if (p.preferRound && d >= 5 && (fill < 0.55f || fill > 0.95f || ar < 0.7f || ar > 1.43f)) continue
             val b = Ball(rx + sx.toFloat() / count, ry + sy.toFloat() / count, (bw + bh) / 4f)
@@ -336,6 +362,43 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         return ts.last() + bestS
     }
 
+    /**
+     * 원근을 고려한 도착 예측. 3D에서 곧게 날아오는 공은 화면에서
+     *   1/r, x/r, y/r 가 시간에 대해 직선이 된다(가까워질수록 빨라지고 커지는 것까지 맞춘다).
+     * 공이 (hx, hy)에 가장 가까워지는 시각을 돌려준다.
+     */
+    fun predictHitPersp(hx: Double, hy: Double, radius: Double, curve: Boolean, horizon: Double = 1.0): Double? {
+        if (ts.size < 4) return null
+        // 작은 공일수록 크기 오차가 1/r에 크게 번지므로, 큰(가까운) 측정값에 더 무게를 둔다(가중치 r^4).
+        val wf = fit(ArrayDeque(rs.map { 1.0 / max(it, 0.5) }), 1, rs.map { it * it * it * it })
+        val t0 = ts.last()
+        val us = ArrayDeque<Double>()
+        val vs = ArrayDeque<Double>()
+        for (i in ts.indices) {
+            val w = ev(wf, ts[i] - t0)
+            if (w <= 0) return predictHit(hx, hy, radius, curve, horizon)
+            us.addLast(xs[i] * w)
+            vs.addLast(ys[i] * w)
+        }
+        val deg = if (curve && ts.size >= 6) 2 else 1
+        val cu = fit(us, deg)
+        val cv = fit(vs, deg)
+        var bestD = Double.MAX_VALUE
+        var bestS = 0.0
+        var s = -0.2
+        var end = horizon
+        while (s <= horizon) {
+            val w = ev(wf, s)
+            if (w <= 1e-6) { end = s; break } // 공이 화면 앞까지 왔다
+            val d = hypot(ev(cu, s) / w - hx, ev(cv, s) / w - hy)
+            if (d < bestD) { bestD = d; bestS = s }
+            s += 0.001
+        }
+        if (bestD > radius) return null
+        if (bestS > end - 0.002) return null
+        return t0 + bestS
+    }
+
     /** 처음 대비 지금 공 크기 비율 */
     fun growth(): Double = if (rs.size < 2) 1.0 else rs.last() / max(rs.first(), 0.5)
 
@@ -346,7 +409,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     fun predictSize(targetD: Double, horizon: Double = 1.0): Double? {
         if (ts.size < 3) return null
         val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
-        val c = fit(inv, 1)
+        val c = fit(inv, 1, rs.map { it * it * it * it })
         val goal = 2.0 / targetD
         if (c[0] <= goal) return ts.last()
         if (c[1] >= 0) return null // 커지지 않는 중
@@ -363,7 +426,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     }
 
     /** 마지막 시각을 0으로 둔 다항식 최소제곱 맞춤. 계수는 낮은 차수부터. */
-    private fun fit(v: ArrayDeque<Double>, deg: Int): DoubleArray {
+    private fun fit(v: ArrayDeque<Double>, deg: Int, wts: List<Double>? = null): DoubleArray {
         val m = deg + 1
         val a = Array(m) { DoubleArray(m + 1) }
         val t0 = ts.last()
@@ -372,16 +435,17 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             val pw = DoubleArray(2 * m)
             pw[0] = 1.0
             for (k in 1 until 2 * m) pw[k] = pw[k - 1] * t
+            val wt = wts?.get(i) ?: 1.0
             for (r in 0 until m) {
-                for (c in 0 until m) a[r][c] += pw[r + c]
-                a[r][m] += v[i] * pw[r]
+                for (c in 0 until m) a[r][c] += wt * pw[r + c]
+                a[r][m] += wt * v[i] * pw[r]
             }
         }
         for (col in 0 until m) {
             var piv = col
             for (r in col + 1 until m) if (abs(a[r][col]) > abs(a[piv][col])) piv = r
             val tmp = a[col]; a[col] = a[piv]; a[piv] = tmp
-            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1).copyOf(m) else doubleArrayOf(v.last(), 0.0)
+            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1, wts).copyOf(m) else doubleArrayOf(v.last(), 0.0)
             for (r in 0 until m) {
                 if (r == col) continue
                 val f = a[r][col] / a[col][col]

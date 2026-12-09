@@ -33,7 +33,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
 
     private val dp = resources.displayMetrics.density
     private val regionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeWidth = 2 * dp; color = 0xFFFFD84D.toInt()
+        style = Paint.Style.STROKE; strokeWidth = 2 * dp; color = 0xFF4DD2FF.toInt()
         pathEffect = DashPathEffect(floatArrayOf(10 * dp, 6 * dp), 0f)
     }
     private val hitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -47,7 +47,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         style = Paint.Style.STROKE; strokeWidth = 1.5f * dp; color = 0xFF4DFF88.toInt()
     }
     private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeWidth = 3 * dp; color = 0xFFFFD84D.toInt()
+        style = Paint.Style.STROKE; strokeWidth = 3 * dp; color = 0xFF4DD2FF.toInt()
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFFFFFF.toInt(); textSize = 14 * dp; textAlign = Paint.Align.CENTER; isFakeBoldText = true
@@ -114,7 +114,8 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         // 탭한 순간 타격 지점이 잠깐 번쩍인다.
         val since = (System.nanoTime() - svc.lastTapNs) / 1e6
         if (since < 250) {
-            val (fx, fy) = svc.hitPoint()
+            val fx = svc.lastTapX
+            val fy = svc.lastTapY
             flashPaint.alpha = (255 * (1 - since / 250)).toInt()
             c.drawCircle(fx, fy, (14 + since / 8).toFloat() * dp, flashPaint)
             postInvalidateOnAnimation()

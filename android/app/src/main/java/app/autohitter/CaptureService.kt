@@ -53,7 +53,7 @@ class CaptureService : Service() {
     private val main = Handler(Looper.getMainLooper())
 
     private val detector = Detector()
-    private val tracker = Tracker()
+    private val tracker = Tracker(keep = 10)
     private var px = IntArray(0)
     @Volatile private var fw = 0
     @Volatile private var fh = 0
@@ -69,6 +69,11 @@ class CaptureService : Service() {
     @Volatile var pickAt: FloatArray? = null             // 색을 찍을 화면 좌표
     @Volatile private var resetTrack = false
     @Volatile var lastTapNs = 0L; private set            // 마지막으로 탭한 시각 (화면 표시용)
+    @Volatile var lastTapX = 0f; private set
+    @Volatile var lastTapY = 0f; private set
+    @Volatile var markerSeen = false; private set        // 노란 원을 기억하고 있는지
+    private var marker: Ball? = null
+    private var markerTs = -10.0
     @Volatile var notice: String? = null; private set    // 잠깐 보여 줄 안내
     @Volatile var noticeUntilNs = 0L; private set
     @Volatile var learning = false; private set          // 공 자동 인식 중
@@ -198,19 +203,43 @@ class CaptureService : Service() {
         }, 300)
     }
 
+    /** 감지 영역을 캡처 프레임 좌표로 (x, y, 폭, 높이). 영역이 없으면 화면 전체. */
+    private fun frameRegion(w: Int, h: Int): IntArray {
+        val c = cfg
+        if (!c.hasRegion()) return intArrayOf(0, 0, w, h)
+        val s = w.toFloat() / screenW
+        val rx = (c.regL * s).toInt().coerceIn(0, w - 1)
+        val ry = (c.regT * s).toInt().coerceIn(0, h - 1)
+        val rw = (c.regR * s).toInt().coerceIn(rx + 1, w) - rx
+        val rh = (c.regB * s).toInt().coerceIn(ry + 1, h) - ry
+        return intArrayOf(rx, ry, rw, rh)
+    }
+
     private fun onFrame(r: ImageReader) {
         val img = try { r.acquireLatestImage() } catch (e: Exception) { null } ?: return
         val w = img.width
         val h = img.height
         val stride: Int
         val ts: Double
+        val reg = frameRegion(w, h)
         try {
             val pl = img.planes[0]
             stride = pl.rowStride / pl.pixelStride
             val ib = pl.buffer.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
             val n = ib.remaining()
             if (px.size < n) px = IntArray(n)
-            ib.get(px, 0, n)
+            if (pickAt != null || !cfg.hasRegion()) {
+                ib.get(px, 0, n)
+            } else {
+                // 감지 영역 줄만 복사한다(전체를 복사하는 것보다 훨씬 빨라서 초당 처리 장수가 늘어난다).
+                val (rx, ry, rw, rh) = reg
+                for (y in ry until ry + rh) {
+                    val o = y * stride + rx
+                    if (o + rw > n) break
+                    ib.position(o)
+                    ib.get(px, o, rw)
+                }
+            }
             val now = System.nanoTime()
             val stamp = img.timestamp
             ts = (if (stamp > 0 && abs(now - stamp) < 1_000_000_000L) stamp else now) / 1e9
@@ -220,10 +249,10 @@ class CaptureService : Service() {
             img.close()
         }
         if (w != fw || h != fh) return
-        process(stride, w, h, ts)
+        process(stride, w, h, ts, reg)
     }
 
-    private fun process(stride: Int, w: Int, h: Int, ts: Double) {
+    private fun process(stride: Int, w: Int, h: Int, ts: Double, reg: IntArray) {
         val c = cfg
         val s = w.toFloat() / screenW
         if (resetTrack) {
@@ -247,13 +276,7 @@ class CaptureService : Service() {
             main.post { panel?.refresh() }
         }
 
-        var rx = 0; var ry = 0; var rw = w; var rh = h
-        if (c.hasRegion()) {
-            rx = (c.regL * s).toInt().coerceIn(0, w - 1)
-            ry = (c.regT * s).toInt().coerceIn(0, h - 1)
-            rw = (c.regR * s).toInt().coerceIn(rx + 1, w) - rx
-            rh = (c.regB * s).toInt().coerceIn(ry + 1, h) - ry
-        }
+        val (rx, ry, rw, rh) = reg
         if (learnStart) {
             learnStart = false
             learnDet.reset()
@@ -267,7 +290,22 @@ class CaptureService : Service() {
             return
         }
 
-        val params = DetectParams(c.motion, c.color, c.tol, c.motionThresh, c.minD * s, c.maxD * s, moveOnly = c.moveOnly)
+        // 노란 원: 공이 들어올 자리. 보이면 위치를 기억해 둔다(공이 날아오는 동안 사라져도 쓴다).
+        if (c.useMarker) {
+            val mk = detector.findMarker(px, stride, rx, ry, rw, rh, 10f * s, max(rw, rh).toFloat())
+            if (mk != null) {
+                marker = mk
+                markerTs = ts
+            }
+        }
+        val mk = if (c.useMarker && ts - markerTs < 4.0) marker else null
+        markerSeen = mk != null
+
+        val bright = ((c.color shr 16) and 255) > 200 && ((c.color shr 8) and 255) > 200 && (c.color and 255) > 200
+        val params = DetectParams(
+            c.motion, c.color, c.tol, c.motionThresh, c.minD * s, c.maxD * s,
+            moveOnly = c.moveOnly, preferRound = true, brightOnly = bright && !c.motion,
+        )
         val ball = detector.detect(px, stride, rx, ry, rw, rh, params, tracker.last())
         tracker.add(ts, ball)
 
@@ -281,11 +319,13 @@ class CaptureService : Service() {
         lastBall = ball?.let { Ball(it.x / s, it.y / s, it.r / s) }
 
         if (!active) return
-        val (hx, hy) = hitPoint()
-        val t = if (c.sizeMode) {
-            tracker.predictSize(c.target * s.toDouble())
-        } else {
-            tracker.predictHit(hx * s.toDouble(), hy * s.toDouble(), c.radius * s.toDouble(), c.curve)
+        // 탭할 곳: 노란 원이 있으면 그 자리, 없으면 타격 지점(기본: 화면 가운데)
+        val (hx, hy) = if (mk != null && c.tapMarker) (mk.x / s) to (mk.y / s) else hitPoint()
+        val t = when {
+            // 노란 원 자리에 공이 도착하는 순간(원근 고려)
+            mk != null -> tracker.predictHitPersp(mk.x.toDouble(), mk.y.toDouble(), max(mk.r * 1.5f, 40f * s).toDouble(), c.curve)
+            c.sizeMode -> tracker.predictSize(c.target * s.toDouble())
+            else -> tracker.predictHitPersp(hx * s.toDouble(), hy * s.toDouble(), c.radius * s.toDouble(), c.curve)
         } ?: return
         val now = System.nanoTime() / 1e9
         if (now < coolUntil) return
@@ -301,11 +341,14 @@ class CaptureService : Service() {
             if (ok) {
                 taps++
                 lastTapNs = System.nanoTime()
+                lastTapX = x
+                lastTapY = y
             } else {
                 tapFailed = true
             }
         }, delay)
         coolUntil = max(at, now) + c.cooldown / 1000.0
+        markerTs = -10.0 // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
     }
 
     // 2단계(공 한 번 끝까지 지켜보기)용 기록

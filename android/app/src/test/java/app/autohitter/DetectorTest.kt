@@ -5,6 +5,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.max
 import kotlin.random.Random
 
 class DetectorTest {
@@ -234,5 +235,95 @@ class DetectorTest {
         }
         assertNotNull(res)
         assertEquals(0xFCFCFA, res!!.first)
+    }
+
+    /** 3D로 곧게 날아오는 공을 원근 투영한 화면 위치·크기 */
+    private fun proj(t: Double): Triple<Double, Double, Double> {
+        val z = 18.4 - 32 * t          // 거리(m), 시속 115km
+        val x = 0.3 - 0.5 * t          // 좌우(m)
+        val yy = 1.8 - 1.6 * t + 2.5 * t * t // 높이(m, 살짝 떨어짐)
+        val f = 780.0 // 홈플레이트에서 반지름 약 12px (게임 화면과 비슷)
+        return Triple(200 + f * x / z, 200 - f * (yy - 1.0) / z, f * 0.037 / z)
+    }
+
+    @Test
+    fun predictsPerspectiveArrivalAtMarker() {
+        // 홈플레이트(z = 2.4m)를 지나는 때와 그때 화면 위치(노란 원 자리)
+        val arrive = (18.4 - 2.4) / 32
+        val (mx, my, _) = proj(arrive)
+        val tr = Tracker(keep = 10)
+        val rnd = Random(9)
+        var t = 0.05
+        var pred: Double? = null
+        while (t < arrive - 0.06) {
+            val (x, y, r) = proj(t)
+            // 측정 잡음: 위치 ±0.5px, 반지름 ±0.5px (작은 공은 크기 재기가 거칠다)
+            tr.add(t, Ball((x + rnd.nextDouble(-0.5, 0.5)).toFloat(), (y + rnd.nextDouble(-0.5, 0.5)).toFloat(),
+                (r + rnd.nextDouble(-0.5, 0.5)).coerceAtLeast(1.0).toFloat()))
+            pred = tr.predictHitPersp(mx, my, 30.0, curve = true)
+            t += 1.0 / 30
+        }
+        assertNotNull(pred)
+        assertEquals(arrive, pred!!, 0.015)
+    }
+
+    /** 게임 전체 흐름: 노란 원이 먼저 뜨고 → 공이 원근으로 다가오는 화면을 실제로 그려서 인식·예측 */
+    @Test
+    fun fullPitchWithYellowMarker() {
+        val W = 400; val H = 400
+        // 이 화면에 맞춘 원근 투영: 홈플레이트에서 (210, 200), 반지름 약 7.7px
+        fun proj(t: Double): Triple<Double, Double, Double> {
+            val z = 18.4 - 32 * t
+            val x = 0.3 - 0.5 * t
+            val yy = 1.8 - 1.6 * t + 2.5 * t * t
+            return Triple(200 + 500 * x / z, 330 - 500 * (yy - 1.0) / z, 500 * 0.037 / z)
+        }
+        fun draw(t: Double, withBall: Boolean, withMarker: Boolean, rnd: Random): IntArray {
+            val px = IntArray(W * H)
+            for (k in px.indices) { val n = rnd.nextInt(10); px[k] = rgba(20 + n, 33 + n, 80 + n) }
+            // 투수 유니폼(움직임)
+            val ux = 170 + (30 * kotlin.math.sin(t * 8)).toInt()
+            for (y in 190 until 300) for (x in ux until ux + 50) px[y * W + x] = rgba(222, 222, 226)
+            val arrive = 16.0 / 32
+            if (withMarker) { // 반투명 노란 원 (공이 들어올 자리)
+                val (mx, my, _) = proj(arrive)
+                for (y in 0 until H) for (x in 0 until W) if ((x - mx) * (x - mx) + (y - my) * (y - my) <= 30.0 * 30) {
+                    px[y * W + x] = rgba(200, 170, 55)
+                }
+            }
+            if (withBall) {
+                val (bx, by, r) = proj(t)
+                for (y in (by - r - 1).toInt()..(by + r + 1).toInt()) for (x in (bx - r - 1).toInt()..(bx + r + 1).toInt()) {
+                    if (x !in 0 until W || y !in 0 until H) continue
+                    if ((x - bx) * (x - bx) + (y - by) * (y - by) <= r * r) px[y * W + x] = rgba(254, 254, 252)
+                }
+            }
+            return px
+        }
+        val arrive = 16.0 / 32
+        val (mx, my, _) = proj(arrive)
+        val rnd = Random(10)
+        val det = Detector()
+        val tr = Tracker(keep = 10)
+        val p = DetectParams(false, 0xFEFEFC, 24, 30, 3f, 80f, moveOnly = true, preferRound = true, brightOnly = true)
+        // 투구 전: 노란 원이 보인다
+        val pre = draw(-0.5, false, true, rnd)
+        val mk = det.findMarker(pre, W, 0, 0, W, H, 10f, 400f)
+        assertNotNull(mk)
+        assertEquals(mx, mk!!.x.toDouble(), 2.0)
+        assertEquals(my, mk.y.toDouble(), 2.0)
+        det.detect(pre, W, 0, 0, W, H, p, null)
+        // 투구: 노란 원은 사라지고 공이 날아온다 (30fps)
+        var t = 0.02
+        var pred: Double? = null
+        while (t < arrive - 1.5 / 30) {
+            val px = draw(t, true, false, rnd)
+            val b = det.detect(px, W, 0, 0, W, H, p, tr.last())
+            tr.add(t, b)
+            pred = tr.predictHitPersp(mk.x.toDouble(), mk.y.toDouble(), max(mk.r * 1.5f, 40f).toDouble(), true)
+            t += 1.0 / 30
+        }
+        assertNotNull(pred)
+        assertEquals(arrive, pred!!, 0.02)
     }
 }
