@@ -154,6 +154,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
                         cfg.regL = r.left.toInt(); cfg.regT = r.top.toInt()
                         cfg.regR = r.right.toInt(); cfg.regB = r.bottom.toInt()
                         cfg.save()
+                        svc.onRegionChanged()
                     }
                     svc.setEdit(NONE)
                 }

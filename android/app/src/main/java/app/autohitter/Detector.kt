@@ -2,6 +2,7 @@ package app.autohitter
 
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 
 /** 공 하나의 위치(중심)와 반지름. */
@@ -15,6 +16,9 @@ data class DetectParams(
     val motionThresh: Int,   // 움직임 기준 밝기 차이
     val minD: Float,         // 공 최소 지름
     val maxD: Float,         // 공 최대 지름
+    val moveOnly: Boolean = false,    // 색 모드에서 움직이는 것만 공으로 본다
+    val preferRound: Boolean = false, // 동그란 것만 받고, 단서가 없으면 가장 동그란 것을 고른다
+    val brightOnly: Boolean = false,  // 움직임 모드에서 움직이는 것 중 가장 밝은 부분만 남긴다(흰 공 찾기용)
 )
 
 /**
@@ -44,13 +48,18 @@ class Detector {
         }
         if (p.motion) {
             if (!motionMask(px, stride, rx, ry, rw, rh, p.motionThresh)) return null
+            if (p.brightOnly) keepBrightest(px, stride, rx, ry, rw, rh)
+        } else if (p.moveOnly) {
+            // 움직임 마스크와 색 마스크가 둘 다 맞는 곳만 남긴다.
+            if (!motionMask(px, stride, rx, ry, rw, rh, p.motionThresh)) return null
+            colorMask(px, stride, rx, ry, rw, rh, p.color, p.tol, and = true)
         } else {
-            colorMask(px, stride, rx, ry, rw, rh, p.color, p.tol)
+            colorMask(px, stride, rx, ry, rw, rh, p.color, p.tol, and = false)
         }
         return blobs(rx, ry, rw, rh, p, hint)
     }
 
-    private fun colorMask(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, color: Int, tol: Int) {
+    private fun colorMask(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, color: Int, tol: Int, and: Boolean) {
         val tr = (color shr 16) and 255
         val tg = (color shr 8) and 255
         val tb = color and 255
@@ -62,7 +71,28 @@ class Detector {
                 val ok = abs((v and 255) - tr) <= tol &&
                     abs(((v shr 8) and 255) - tg) <= tol &&
                     abs(((v shr 16) and 255) - tb) <= tol
-                mask[m++] = if (ok) 1 else 0
+                mask[m] = if (ok && (!and || mask[m].toInt() == 1)) 1 else 0
+                m++
+            }
+        }
+    }
+
+    private fun gray(v: Int) = ((v and 255) * 77 + ((v shr 8) and 255) * 150 + ((v shr 16) and 255) * 29) shr 8
+
+    /** 마스크된 곳 중 가장 밝은 값보다 30 이상 어두운 곳은 지운다(공이 흰 유니폼 앞을 지날 때 분리). */
+    private fun keepBrightest(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int) {
+        var top = 0
+        for (y in 0 until rh) {
+            val i0 = (ry + y) * stride + rx
+            for (x in 0 until rw) if (mask[y * rw + x].toInt() == 1) top = max(top, gray(px[i0 + x]))
+        }
+        if (top < 170) return // 밝게 움직이는 게 없으면 그대로 둔다
+        val cut = top - 30
+        for (y in 0 until rh) {
+            val i0 = (ry + y) * stride + rx
+            for (x in 0 until rw) {
+                val m = y * rw + x
+                if (mask[m].toInt() == 1 && gray(px[i0 + x]) < cut) mask[m] = 0
             }
         }
     }
@@ -125,9 +155,17 @@ class Detector {
             if (d < p.minD || d > p.maxD) continue
             val ar = bw.toFloat() / bh
             if (ar < 0.4f || ar > 2.5f) continue
-            if (count.toFloat() / (bw * bh) < 0.35f) continue
+            val fill = count.toFloat() / (bw * bh)
+            if (fill < 0.35f) continue
+            // 동그란 것만: 원은 사각형 안을 약 78.5% 채우고 가로세로가 비슷하다(아주 작은 점은 봐준다).
+            if (p.preferRound && d >= 5 && (fill < 0.55f || fill > 0.95f || ar < 0.7f || ar > 1.43f)) continue
             val b = Ball(rx + sx.toFloat() / count, ry + sy.toFloat() / count, (bw + bh) / 4f)
-            val score = if (hint != null) -hypot(b.x - hint.x, b.y - hint.y).toDouble() else count.toDouble()
+            val score = when {
+                hint != null -> -hypot(b.x - hint.x, b.y - hint.y).toDouble()
+                // 원은 사각형 안을 약 78.5% 채운다. 그에 가깝고 정사각형에 가까울수록 높은 점수.
+                p.preferRound -> -(abs(count.toDouble() / (bw * bh) - 0.785) * 3 + abs(ln(ar.toDouble())))
+                else -> count.toDouble()
+            }
             if (score > bestScore) {
                 bestScore = score
                 best = b
@@ -209,6 +247,8 @@ class BallLearner(private val minSpeed: Double) {
         tr.reset(); colors.clear(); diams.clear(); lastResets = tr.resets
     }
 
+    fun last() = tr.last()
+
     /** 결과: (0xRRGGBB 색, 지름) */
     fun add(t: Double, ball: Ball?, color: Int): Pair<Int, Float>? {
         tr.add(t, ball)
@@ -218,7 +258,7 @@ class BallLearner(private val minSpeed: Double) {
         }
         if (ball == null) return null
         colors.add(color); diams.add(ball.r * 2)
-        if (colors.size < 5 || tr.speed() < minSpeed) return null
+        if (colors.size < 5 || (tr.speed() < minSpeed && tr.growth() < 1.4)) return null
         fun med(f: (Int) -> Int) = colors.map(f).sorted()[colors.size / 2]
         val r = med { (it shr 16) and 255 }
         val g = med { (it shr 8) and 255 }
@@ -296,14 +336,21 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         return ts.last() + bestS
     }
 
-    /** 공 지름이 targetD에 도달하는 시각(다가오는 공). */
+    /** 처음 대비 지금 공 크기 비율 */
+    fun growth(): Double = if (rs.size < 2) 1.0 else rs.last() / max(rs.first(), 0.5)
+
+    /**
+     * 공 지름이 targetD에 도달하는 시각(다가오는 공).
+     * 화면 속 크기는 거리에 반비례하므로(원근), 1/반지름이 시간에 따라 직선으로 줄어든다고 보고 맞춘다.
+     */
     fun predictSize(targetD: Double, horizon: Double = 1.0): Double? {
         if (ts.size < 3) return null
-        val c = fit(rs, 1)
-        val rNow = c[0]
-        if (2 * rNow >= targetD) return ts.last()
-        if (c[1] <= 0) return null
-        val dt = (targetD / 2 - rNow) / c[1]
+        val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
+        val c = fit(inv, 1)
+        val goal = 2.0 / targetD
+        if (c[0] <= goal) return ts.last()
+        if (c[1] >= 0) return null // 커지지 않는 중
+        val dt = (goal - c[0]) / c[1]
         if (dt > horizon) return null
         return ts.last() + dt
     }

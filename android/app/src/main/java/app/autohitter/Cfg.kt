@@ -16,7 +16,7 @@ class Cfg(ctx: Context) {
     @Volatile var color = sp.getInt("color", 0xFFFFFF)
     @Volatile var tol = sp.getInt("tol", 40)
     @Volatile var motionThresh = sp.getInt("motionThresh", 30)
-    @Volatile var minD = sp.getInt("minD", 12)
+    @Volatile var minD = sp.getInt("minD", 4)
     @Volatile var maxD = sp.getInt("maxD", 160)
     @Volatile var sizeMode = sp.getBoolean("sizeMode", false)
     @Volatile var radius = sp.getInt("radius", 150)
@@ -26,6 +26,7 @@ class Cfg(ctx: Context) {
     @Volatile var cooldown = sp.getInt("cooldown", 300)
     @Volatile var hold = sp.getInt("hold", 20)
     @Volatile var guide = sp.getBoolean("guide", true)
+    @Volatile var moveOnly = sp.getBoolean("moveOnly", true)   // 움직이는 것만 공으로
     @Volatile var ballSet = sp.getBoolean("ballSet", false)   // 공을 알려 줬는지
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
@@ -34,7 +35,7 @@ class Cfg(ctx: Context) {
 
     /** 위치 말고 인식·타이밍 설정만 기본값으로 */
     fun resetTuning() {
-        motion = false; tol = 40; motionThresh = 30; minD = 12; maxD = 160; sizeMode = false
+        motion = false; moveOnly = true; tol = 40; motionThresh = 30; minD = 4; maxD = 160; sizeMode = false
         radius = 150; target = 120; curve = true; offset = 0; cooldown = 300; hold = 20; guide = true
         save()
     }
@@ -50,7 +51,7 @@ class Cfg(ctx: Context) {
             .putInt("motionThresh", motionThresh).putInt("minD", minD).putInt("maxD", maxD)
             .putBoolean("sizeMode", sizeMode).putInt("radius", radius).putInt("target", target)
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
-            .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet)
+            .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

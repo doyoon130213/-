@@ -3,6 +3,7 @@ package app.autohitter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.random.Random
 
@@ -152,12 +153,86 @@ class DetectorTest {
 
     @Test
     fun predictsSizeArrival() {
+        // 원근: 거리 z(t) = 18 - 30t (m), 반지름 = 60/z. 지름 30px(반지름 15)이 되는 때 z=4 → t=14/30
         val tr = Tracker()
-        // 지름이 초당 100px씩 커지는 다가오는 공. 지름 60px이 되는 시각 = 0.5초
         for (i in 0 until 10) {
-            val t = i / 30.0
-            tr.add(t, Ball(200f, 150f, ((10 + 100 * t) / 2).toFloat()))
+            val t = i / 60.0
+            tr.add(t, Ball(200f, 150f, (60 / (18 - 30 * t)).toFloat()))
         }
-        assertEquals(0.5, tr.predictSize(60.0)!!, 0.005)
+        assertEquals(14 / 30.0, tr.predictSize(30.0)!!, 0.005)
+    }
+
+    /** 이 게임처럼: 멀리서 다가오며 커지는 흰 공 + 움직이는 흰 유니폼 + 가만히 있는 흰 선 */
+    private fun pitchFrame(t: Double, rnd: Random): Pair<IntArray, Double> {
+        val px = IntArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val n = rnd.nextInt(12)
+            px[y * w + x] = rgba(25 + n, 40 + n, 90 + n) // 남색 관중석 벽
+        }
+        // 가만히 있는 흰 스트라이크 존 선
+        for (y in 40 until 260) { px[y * w + 120] = rgba(255, 255, 255); px[y * w + 280] = rgba(255, 255, 255) }
+        for (x in 120..280) { px[40 * w + x] = rgba(255, 255, 255); px[260 * w + x] = rgba(255, 255, 255) }
+        // 투수 유니폼: 밝은 회색 덩어리가 팔을 휘두르듯 움직인다
+        val ux = 180 + (40 * kotlin.math.sin(t * 9)).toInt()
+        for (y in 150 until 230) for (x in ux until ux + 45) px[y * w + x] = rgba(225, 225, 228)
+        // 공: z = 18 - 30t, 반지름 = 60/z, 조금씩 오른쪽 위로 이동
+        val z = 18 - 30 * t
+        val r = 60 / z
+        val bx = 200 + 40 * t
+        val by = 170 - 60 * t
+        if (t > 0) for (y in (by - r).toInt()..(by + r).toInt() + 1) for (x in (bx - r).toInt()..(bx + r).toInt() + 1) {
+            if (x !in 0 until w || y !in 0 until h) continue
+            if ((x - bx) * (x - bx) + (y - by) * (y - by) <= r * r) px[y * w + x] = rgba(252, 252, 250)
+        }
+        return Pair(px, r)
+    }
+
+    @Test
+    fun tracksApproachingBallAmongMovingUniform() {
+        val d = Detector()
+        val tr = Tracker()
+        val p = DetectParams(false, 0xFCFCFA, 20, 30, 3f, 60f, moveOnly = true)
+        val rnd = Random(7)
+        d.detect(pitchFrame(-1.0, rnd).first, w, 0, 0, w, h, p, null)
+        // 지름 28px(반지름 14)이 되는 때: z = 60/14 → t = (18 - 60/14)/30
+        val arrive = (18 - 60.0 / 14) / 30
+        var t = 1.0 / 30
+        var pred: Double? = null
+        var found = 0
+        while (t < arrive - 0.05) {
+            val (px, _) = pitchFrame(t, rnd)
+            val b = d.detect(px, w, 0, 0, w, h, p, tr.last())
+            if (b != null) {
+                found++
+                // 공이 아닌 유니폼이나 선을 잡으면 안 된다
+                assertEquals(200 + 40 * t, b.x.toDouble(), 2.0)
+            }
+            tr.add(t, b)
+            pred = tr.predictSize(28.0)
+            t += 1.0 / 30
+        }
+        assertTrue(found >= 8)
+        assertNotNull(pred)
+        assertEquals(arrive, pred!!, 0.02)
+    }
+
+    @Test
+    fun learnsApproachingBall() {
+        val d = Detector()
+        val learner = BallLearner(minSpeed = 1000.0) // 옆으로는 거의 안 움직이는 공
+        val p = DetectParams(true, 0, 0, 30, 3f, 80f, preferRound = true, brightOnly = true)
+        val rnd = Random(8)
+        d.detect(pitchFrame(-1.0, rnd).first, w, 0, 0, w, h, p, null)
+        var res: Pair<Int, Float>? = null
+        var t = 0.0
+        while (res == null && t < 0.5) {
+            t += 1.0 / 30
+            val (px, _) = pitchFrame(t, rnd)
+            val b = d.detect(px, w, 0, 0, w, h, p, learner.last())
+            val c = if (b != null) Px.avgColor(px, w, w, h, b.x.toInt(), b.y.toInt()) else 0
+            res = learner.add(t, b, c)
+        }
+        assertNotNull(res)
+        assertEquals(0xFCFCFA, res!!.first)
     }
 }

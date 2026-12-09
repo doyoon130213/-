@@ -281,7 +281,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         }
         col.addView(rowOf(hitBtn, learnBtn))
         col.gap(6)
-        regionBtn = btn("감지 영역 (선택)", 12f) { edit(GuideView.REGION) }
+        regionBtn = btn("감지 영역", 12f) { edit(GuideView.REGION) }
         col.addView(regionBtn)
 
         // 타이밍: 가장 자주 만지는 값이라 밖에 둔다.
@@ -321,6 +321,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             addView(pickBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         })
         a.gap(4)
+        a.toggle("움직이는 것만 공으로 보기", { cfg.moveOnly }) { cfg.moveOnly = it }
         a.seek("색 허용 범위", 0, 150, { "$it" }, { cfg.tol }) { cfg.tol = it }
         a.seek("움직임 기준 (낮을수록 민감)", 5, 120, { "$it" }, { cfg.motionThresh }) { cfg.motionThresh = it }
         a.seek("공 최소 크기", 2, 400, { "${it}px" }, { cfg.minD }) { cfg.minD = it }
@@ -340,7 +341,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.gap(8)
         a.addView(rowOf(
             btn("영역 지우기", 12f) {
-                cfg.regL = -1; cfg.regT = -1; cfg.regR = -1; cfg.regB = -1; cfg.save(); refresh()
+                cfg.regL = -1; cfg.regT = -1; cfg.regR = -1; cfg.regB = -1; cfg.save(); svc.onRegionChanged(); refresh()
             },
             btn("지점 가운데로", 12f) {
                 cfg.hitX = -1f; cfg.hitY = -1f; cfg.save(); refresh()
@@ -384,7 +385,8 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private fun nextStep(): Pair<String, Int> = when {
         svc.learning || svc.editMode() == GuideView.LEARN -> "공을 찾는 중… 공을 날아오게 하세요" to green
         TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
-        !cfg.ballSet && !cfg.motion -> "'공 자동 인식'으로 공을 알려 주세요" to warn
+        !cfg.hasRegion() && !cfg.ballSet -> "① '감지 영역'으로 공이 오는 곳을 그려요" to warn
+        !cfg.ballSet && !cfg.motion -> "② '공 자동 인식'으로 공을 알려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.active -> "작동 중 · 동그란 버튼을 누르면 멈춰요" to green
         else -> "준비 완료! ▶ 시작을 누르세요" to green
@@ -396,7 +398,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val mode = svc.editMode()
         hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점\n(지금: 가운데)"
         learnBtn.text = if (svc.learning || mode == GuideView.LEARN) "인식 취소" else "공 자동 인식"
-        regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓ (다시 그리기)" else "감지 영역 (선택)"
+        regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓ (다시 그리기)" else "감지 영역"
         pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
         learnBtn.background = round(Color.TRANSPARENT, p(10), if (cfg.ballSet) green else line)
         startBtn.text = if (svc.active) "■ 정지" else "▶ 시작"

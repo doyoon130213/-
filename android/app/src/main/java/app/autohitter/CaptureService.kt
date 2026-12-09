@@ -162,7 +162,8 @@ class CaptureService : Service() {
         val (w, h) = realSize()
         screenW = w
         screenH = h
-        val s = min(1f, 540f / min(w, h))
+        // 감지 영역을 정했으면 작은 공도 놓치지 않게 원본에 가까운 해상도로 본다.
+        val s = min(1f, (if (cfg.hasRegion()) 1440f else 540f) / min(w, h))
         val nfw = max(2, (w * s).toInt() / 2 * 2)
         val nfh = max(2, (h * s).toInt() / 2 * 2)
         val r = ImageReader.newInstance(nfw, nfh, PixelFormat.RGBA_8888, 3)
@@ -257,6 +258,7 @@ class CaptureService : Service() {
             learnStart = false
             learnDet.reset()
             learner = BallLearner(80.0 * s)
+            learnColor = -1
             learnUntil = ts + 20.0
             learning = true
         }
@@ -265,7 +267,7 @@ class CaptureService : Service() {
             return
         }
 
-        val params = DetectParams(c.motion, c.color, c.tol, c.motionThresh, c.minD * s, c.maxD * s)
+        val params = DetectParams(c.motion, c.color, c.tol, c.motionThresh, c.minD * s, c.maxD * s, moveOnly = c.moveOnly)
         val ball = detector.detect(px, stride, rx, ry, rw, rh, params, tracker.last())
         tracker.add(ts, ball)
 
@@ -306,28 +308,84 @@ class CaptureService : Service() {
         coolUntil = max(at, now) + c.cooldown / 1000.0
     }
 
-    /** 움직이는 물체를 찾아 공의 색·크기를 배운다. */
+    // 2단계(공 한 번 끝까지 지켜보기)용 기록
+    private var learnColor = -1
+    private var obsT = ArrayList<Double>()
+    private var obsR = ArrayList<Float>()
+    private var obsX = ArrayList<Float>()
+    private var obsY = ArrayList<Float>()
+    private var obsLastSeen = 0.0
+
+    /**
+     * 1단계: 움직이는 것 중 밝고 동그란 것을 찾아 공의 색을 배운다.
+     * 2단계: 그 공이 사라질 때까지 지켜보며 크기 변화를 재서, 다가오는 공이면 '공이 커지면' 모드로 맞춘다.
+     */
     private fun learn(stride: Int, w: Int, h: Int, ts: Double, s: Float, rx: Int, ry: Int, rw: Int, rh: Int) {
         if (ts > learnUntil) {
+            if (learnColor >= 0) return finishLearn(s)
             learning = false
             say("공을 못 찾았어요. '공 직접 누르기'를 써 보세요")
             main.post { setEdit(GuideView.NONE); panel?.show() }
             return
         }
-        val p = DetectParams(true, 0, 0, 30, 4f, min(w, h) * 0.3f)
-        val b = learnDet.detect(px, stride, rx, ry, rw, rh, p, null)
-        val color = if (b != null) Px.avgColor(px, stride, w, h, b.x.toInt(), b.y.toInt()) else 0
-        val res = learner.add(ts, b, color) ?: return
+        val small = min(w, h)
+        if (learnColor < 0) {
+            val p = DetectParams(true, 0, 0, 30, 3f, small * 0.15f, preferRound = true, brightOnly = true)
+            val b = learnDet.detect(px, stride, rx, ry, rw, rh, p, learner.last())
+            val color = if (b != null) Px.avgColor(px, stride, w, h, b.x.toInt(), b.y.toInt()) else 0
+            val res = learner.add(ts, b, color) ?: return
+            learnColor = res.first
+            obsT.clear(); obsR.clear(); obsX.clear(); obsY.clear()
+            obsLastSeen = ts
+            learnUntil = ts + 3.0 // 공 하나가 끝날 때까지만 더 본다
+            return
+        }
+        val p = DetectParams(false, learnColor, 30, 30, 2f, small * 0.25f, moveOnly = true)
+        val hint = if (obsX.isEmpty()) null else Ball(obsX.last(), obsY.last(), obsR.last())
+        val b = learnDet.detect(px, stride, rx, ry, rw, rh, p, hint)
+        if (b != null && (hint == null || kotlin.math.hypot(b.x - hint.x, b.y - hint.y) < max(60f * s, hint.r * 6))) {
+            obsT.add(ts); obsR.add(b.r); obsX.add(b.x); obsY.add(b.y)
+            obsLastSeen = ts
+        } else if (ts - obsLastSeen > 0.25) {
+            finishLearn(s) // 공이 사라졌다
+        }
+    }
+
+    private fun finishLearn(s: Float) {
         learning = false
-        cfg.color = res.first
+        val color = learnColor
+        learnColor = -1
+        cfg.color = color
         cfg.motion = false
-        setSizeFrom(res.second / s)
+        cfg.moveOnly = true
+        // 흰 공은 흰 유니폼과 섞이지 않게 허용 범위를 좁힌다.
+        val bright = ((color shr 16) and 255) > 200 && ((color shr 8) and 255) > 200 && (color and 255) > 200
+        cfg.tol = if (bright) 24 else 40
+        var msg = "공을 찾았어요! 초록 원이 따라가나 보세요"
+        if (obsR.size >= 4) {
+            val dFirst = obsR.take(3).minOrNull()!! * 2 / s
+            val dMax = obsR.maxOrNull()!! * 2 / s
+            val disp = kotlin.math.hypot(obsX.last() - obsX.first(), obsY.last() - obsY.first()) / s
+            cfg.minD = (dFirst * 0.5f).toInt().coerceAtLeast(4)
+            cfg.maxD = (dMax * 1.6f).toInt().coerceAtLeast(cfg.minD + 10)
+            if (dMax / dFirst >= 1.7f && disp < dMax * 8) {
+                cfg.sizeMode = true
+                cfg.target = (dMax * 0.92f).toInt().coerceAtLeast(4)
+                msg = "공을 찾았어요! 다가오는 공이라 크기 기준으로 칠게요"
+            } else {
+                cfg.sizeMode = false
+            }
+        } else {
+            setSizeFrom(learnerDiam / s)
+        }
         cfg.ballSet = true
         cfg.save()
-        say("공을 찾았어요! 초록 원이 따라가나 보세요")
+        say(msg, 4000)
         resetTrack = true
         main.post { setEdit(GuideView.NONE); panel?.show() }
     }
+
+    private val learnerDiam get() = (learner.last()?.r ?: 6f) * 2
 
     /** 공 지름(화면 px)에 맞춰 공 크기 범위를 넓게 잡는다(공이 커지거나 작아져도 놓치지 않게). */
     private fun setSizeFrom(d: Float) {
@@ -355,6 +413,11 @@ class CaptureService : Service() {
     /** 탭할 곳. 따로 정하지 않았으면 화면 가운데. */
     fun hitPoint(): Pair<Float, Float> =
         if (cfg.hasHit()) cfg.hitX to cfg.hitY else screenW / 2f to screenH / 2f
+
+    /** 감지 영역이 바뀌면 캡처 해상도를 다시 맞춘다. */
+    fun onRegionChanged() {
+        main.post { if (projection != null) setupDisplay() }
+    }
 
     fun setActive(on: Boolean) {
         active = on
