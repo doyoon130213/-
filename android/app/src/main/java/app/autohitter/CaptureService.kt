@@ -68,6 +68,14 @@ class CaptureService : Service() {
     @Volatile var lastBall: Ball? = null; private set   // 화면 좌표
     @Volatile var pickAt: FloatArray? = null             // 색을 찍을 화면 좌표
     @Volatile private var resetTrack = false
+    @Volatile var lastTapNs = 0L; private set            // 마지막으로 탭한 시각 (화면 표시용)
+    @Volatile var notice: String? = null; private set    // 잠깐 보여 줄 안내
+    @Volatile var noticeUntilNs = 0L; private set
+    @Volatile var learning = false; private set          // 공 자동 인식 중
+    private var learnUntil = 0.0
+    @Volatile private var learnStart = false
+    private val learnDet = Detector()
+    private var learner = BallLearner(80.0)
     private var frameDt = 1 / 30.0
     private var lastTs = 0.0
     private var coolUntil = 0.0
@@ -226,16 +234,15 @@ class CaptureService : Service() {
 
         pickAt?.let { p ->
             pickAt = null
-            val x = (p[0] * s).toInt().coerceIn(1, w - 2)
-            val y = (p[1] * s).toInt().coerceIn(1, h - 2)
-            var sr = 0; var sg = 0; var sb = 0
-            for (dy in -1..1) for (dx in -1..1) {
-                val v = px[(y + dy) * stride + x + dx]
-                sr += v and 255; sg += (v shr 8) and 255; sb += (v shr 16) and 255
-            }
-            c.color = ((sr / 9) shl 16) or ((sg / 9) shl 8) or (sb / 9)
+            val x = (p[0] * s).toInt().coerceIn(0, w - 1)
+            val y = (p[1] * s).toInt().coerceIn(0, h - 1)
+            c.color = Px.avgColor(px, stride, w, h, x, y)
             c.motion = false
+            val blob = Px.measureBlob(px, stride, w, h, x, y, 40, (min(w, h) * 0.2f).toInt())
+            if (blob != null) setSizeFrom(blob.r * 2 / s)
+            c.ballSet = true
             c.save()
+            say(if (blob != null) "공 색과 크기를 기억했어요" else "공 색을 기억했어요")
             main.post { panel?.refresh() }
         }
 
@@ -246,6 +253,18 @@ class CaptureService : Service() {
             rw = (c.regR * s).toInt().coerceIn(rx + 1, w) - rx
             rh = (c.regB * s).toInt().coerceIn(ry + 1, h) - ry
         }
+        if (learnStart) {
+            learnStart = false
+            learnDet.reset()
+            learner = BallLearner(80.0 * s)
+            learnUntil = ts + 20.0
+            learning = true
+        }
+        if (learning) {
+            learn(stride, w, h, ts, s, rx, ry, rw, rh)
+            return
+        }
+
         val params = DetectParams(c.motion, c.color, c.tol, c.motionThresh, c.minD * s, c.maxD * s)
         val ball = detector.detect(px, stride, rx, ry, rw, rh, params, tracker.last())
         tracker.add(ts, ball)
@@ -259,11 +278,12 @@ class CaptureService : Service() {
         seen = ball != null
         lastBall = ball?.let { Ball(it.x / s, it.y / s, it.r / s) }
 
-        if (!active || !c.hasHit()) return
+        if (!active) return
+        val (hx, hy) = hitPoint()
         val t = if (c.sizeMode) {
             tracker.predictSize(c.target * s.toDouble())
         } else {
-            tracker.predictHit(c.hitX * s.toDouble(), c.hitY * s.toDouble(), c.radius * s.toDouble(), c.curve)
+            tracker.predictHit(hx * s.toDouble(), hy * s.toDouble(), c.radius * s.toDouble(), c.curve)
         } ?: return
         val now = System.nanoTime() / 1e9
         if (now < coolUntil) return
@@ -271,15 +291,70 @@ class CaptureService : Service() {
         // 다음 프레임을 기다리면 늦을 때 예약한다. 이미 80ms 넘게 지났으면 포기.
         if (at - now > frameDt * 1.5 || now - at > 0.08) return
         val delay = ((at - now) * 1000).toLong().coerceAtLeast(0)
-        val x = c.hitX
-        val y = c.hitY
+        val x = hx
+        val y = hy
         val hold = c.hold.toLong()
         tapHandler.postDelayed({
             val ok = TapService.instance?.tap(x, y, hold) == true
-            if (ok) taps++ else tapFailed = true
+            if (ok) {
+                taps++
+                lastTapNs = System.nanoTime()
+            } else {
+                tapFailed = true
+            }
         }, delay)
         coolUntil = max(at, now) + c.cooldown / 1000.0
     }
+
+    /** 움직이는 물체를 찾아 공의 색·크기를 배운다. */
+    private fun learn(stride: Int, w: Int, h: Int, ts: Double, s: Float, rx: Int, ry: Int, rw: Int, rh: Int) {
+        if (ts > learnUntil) {
+            learning = false
+            say("공을 못 찾았어요. '공 직접 누르기'를 써 보세요")
+            main.post { setEdit(GuideView.NONE); panel?.show() }
+            return
+        }
+        val p = DetectParams(true, 0, 0, 30, 4f, min(w, h) * 0.3f)
+        val b = learnDet.detect(px, stride, rx, ry, rw, rh, p, null)
+        val color = if (b != null) Px.avgColor(px, stride, w, h, b.x.toInt(), b.y.toInt()) else 0
+        val res = learner.add(ts, b, color) ?: return
+        learning = false
+        cfg.color = res.first
+        cfg.motion = false
+        setSizeFrom(res.second / s)
+        cfg.ballSet = true
+        cfg.save()
+        say("공을 찾았어요! 초록 원이 따라가나 보세요")
+        resetTrack = true
+        main.post { setEdit(GuideView.NONE); panel?.show() }
+    }
+
+    /** 공 지름(화면 px)에 맞춰 공 크기 범위를 넓게 잡는다(공이 커지거나 작아져도 놓치지 않게). */
+    private fun setSizeFrom(d: Float) {
+        cfg.minD = (d * 0.4f).toInt().coerceAtLeast(4)
+        cfg.maxD = (d * 3f).toInt().coerceAtLeast(cfg.minD + 10)
+    }
+
+    fun startLearn() {
+        setActive(false)
+        learnStart = true
+        setEdit(GuideView.LEARN)
+    }
+
+    fun cancelLearn() {
+        learnStart = false
+        learning = false
+        setEdit(GuideView.NONE)
+    }
+
+    fun say(msg: String, ms: Long = 3000) {
+        notice = msg
+        noticeUntilNs = System.nanoTime() + ms * 1_000_000
+    }
+
+    /** 탭할 곳. 따로 정하지 않았으면 화면 가운데. */
+    fun hitPoint(): Pair<Float, Float> =
+        if (cfg.hasHit()) cfg.hitX to cfg.hitY else screenW / 2f to screenH / 2f
 
     fun setActive(on: Boolean) {
         active = on

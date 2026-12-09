@@ -137,6 +137,96 @@ class Detector {
     }
 }
 
+/** 픽셀(0xAABBGGRR) 도우미 */
+object Px {
+    /** (x, y) 주변 3x3의 평균 색을 0xRRGGBB로 */
+    fun avgColor(px: IntArray, stride: Int, w: Int, h: Int, x: Int, y: Int): Int {
+        var sr = 0; var sg = 0; var sb = 0; var n = 0
+        for (dy in -1..1) for (dx in -1..1) {
+            val xx = (x + dx).coerceIn(0, w - 1)
+            val yy = (y + dy).coerceIn(0, h - 1)
+            val v = px[yy * stride + xx]
+            sr += v and 255; sg += (v shr 8) and 255; sb += (v shr 16) and 255; n++
+        }
+        return ((sr / n) shl 16) or ((sg / n) shl 8) or (sb / n)
+    }
+
+    private fun near(v: Int, rgb: Int, tol: Int) =
+        abs((v and 255) - ((rgb shr 16) and 255)) <= tol &&
+            abs(((v shr 8) and 255) - ((rgb shr 8) and 255)) <= tol &&
+            abs(((v shr 16) and 255) - (rgb and 255)) <= tol
+
+    /**
+     * (x, y)를 누른 곳의 색과 비슷한 덩어리를 찾아 크기를 잰다.
+     * 덩어리가 maxR보다 크면(배경 등) null.
+     */
+    fun measureBlob(px: IntArray, stride: Int, w: Int, h: Int, x: Int, y: Int, tol: Int, maxR: Int): Ball? {
+        if (x !in 0 until w || y !in 0 until h) return null
+        val seed = avgColor(px, stride, w, h, x, y)
+        val size = 2 * maxR + 1
+        val seen = BooleanArray(size * size)
+        val queue = IntArray(size * size)
+        var head = 0; var tail = 0
+        val x0 = x - maxR; val y0 = y - maxR
+        queue[tail++] = maxR * size + maxR
+        seen[maxR * size + maxR] = true
+        var minX = Int.MAX_VALUE; var maxX = -1; var minY = Int.MAX_VALUE; var maxY = -1
+        var count = 0; var sx = 0L; var sy = 0L
+        while (head < tail) {
+            val c = queue[head++]
+            val lx = c % size; val ly = c / size
+            if (lx == 0 || ly == 0 || lx == size - 1 || ly == size - 1) return null // 너무 큼
+            count++; sx += lx; sy += ly
+            if (lx < minX) minX = lx; if (lx > maxX) maxX = lx
+            if (ly < minY) minY = ly; if (ly > maxY) maxY = ly
+            for (k in 0 until 4) {
+                val nx = lx + if (k == 0) -1 else if (k == 1) 1 else 0
+                val ny = ly + if (k == 2) -1 else if (k == 3) 1 else 0
+                val gx = x0 + nx; val gy = y0 + ny
+                if (gx !in 0 until w || gy !in 0 until h) continue
+                val i = ny * size + nx
+                if (seen[i]) continue
+                seen[i] = true
+                if (near(px[gy * stride + gx], seed, tol)) queue[tail++] = i
+            }
+        }
+        if (count < 4) return null
+        return Ball(x0 + sx.toFloat() / count, y0 + sy.toFloat() / count, (maxX - minX + maxY - minY + 2) / 4f)
+    }
+}
+
+/**
+ * 움직이는 공을 지켜보며 공의 색과 크기를 스스로 알아낸다.
+ * 같은 물체를 5번 이상, 충분히 빠르게 움직이는 것으로 확인하면 결과를 돌려준다.
+ */
+class BallLearner(private val minSpeed: Double) {
+    private val tr = Tracker(keep = 10, maxGap = 0.25)
+    private val colors = ArrayList<Int>()
+    private val diams = ArrayList<Float>()
+    private var lastResets = 0
+
+    fun reset() {
+        tr.reset(); colors.clear(); diams.clear(); lastResets = tr.resets
+    }
+
+    /** 결과: (0xRRGGBB 색, 지름) */
+    fun add(t: Double, ball: Ball?, color: Int): Pair<Int, Float>? {
+        tr.add(t, ball)
+        if (tr.resets != lastResets) {
+            lastResets = tr.resets
+            colors.clear(); diams.clear()
+        }
+        if (ball == null) return null
+        colors.add(color); diams.add(ball.r * 2)
+        if (colors.size < 5 || tr.speed() < minSpeed) return null
+        fun med(f: (Int) -> Int) = colors.map(f).sorted()[colors.size / 2]
+        val r = med { (it shr 16) and 255 }
+        val g = med { (it shr 8) and 255 }
+        val b = med { it and 255 }
+        return Pair((r shl 16) or (g shl 8) or b, diams.sorted()[diams.size / 2])
+    }
+}
+
 /** 최근 위치들로 공의 궤적을 맞추고, 타격 지점에 언제 오는지 예측한다. 시간 단위는 초. */
 class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     private val ts = ArrayDeque<Double>()
@@ -145,9 +235,19 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     private val rs = ArrayDeque<Double>()
 
     val size get() = ts.size
+    /** 궤적을 처음부터 다시 시작한 횟수 */
+    var resets = 0
+        private set
 
     fun reset() {
+        if (ts.isNotEmpty()) resets++
         ts.clear(); xs.clear(); ys.clear(); rs.clear()
+    }
+
+    /** 현재 속력 (px/s). 점이 3개 미만이면 0. */
+    fun speed(): Double {
+        if (ts.size < 3) return 0.0
+        return hypot(fit(xs, 1)[1], fit(ys, 1)[1])
     }
 
     fun last(): Ball? =

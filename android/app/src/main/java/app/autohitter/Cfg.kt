@@ -19,13 +19,25 @@ class Cfg(ctx: Context) {
     @Volatile var minD = sp.getInt("minD", 12)
     @Volatile var maxD = sp.getInt("maxD", 160)
     @Volatile var sizeMode = sp.getBoolean("sizeMode", false)
-    @Volatile var radius = sp.getInt("radius", 80)
+    @Volatile var radius = sp.getInt("radius", 150)
     @Volatile var target = sp.getInt("target", 120)
     @Volatile var curve = sp.getBoolean("curve", true)
     @Volatile var offset = sp.getInt("offset", 0)
     @Volatile var cooldown = sp.getInt("cooldown", 300)
     @Volatile var hold = sp.getInt("hold", 20)
     @Volatile var guide = sp.getBoolean("guide", true)
+    @Volatile var ballSet = sp.getBoolean("ballSet", false)   // 공을 알려 줬는지
+    var panelX = sp.getInt("panelX", -1)
+    var panelY = sp.getInt("panelY", -1)
+    var bubX = sp.getInt("bubX", -1)
+    var bubY = sp.getInt("bubY", -1)
+
+    /** 위치 말고 인식·타이밍 설정만 기본값으로 */
+    fun resetTuning() {
+        motion = false; tol = 40; motionThresh = 30; minD = 12; maxD = 160; sizeMode = false
+        radius = 150; target = 120; curve = true; offset = 0; cooldown = 300; hold = 20; guide = true
+        save()
+    }
 
     fun hasRegion() = regL >= 0 && regR > regL && regB > regT
     fun hasHit() = hitX >= 0f && hitY >= 0f
@@ -38,7 +50,8 @@ class Cfg(ctx: Context) {
             .putInt("motionThresh", motionThresh).putInt("minD", minD).putInt("maxD", maxD)
             .putBoolean("sizeMode", sizeMode).putInt("radius", radius).putInt("target", target)
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
-            .putInt("hold", hold).putBoolean("guide", guide)
+            .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet)
+            .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }
 }

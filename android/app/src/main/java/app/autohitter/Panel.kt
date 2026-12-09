@@ -1,8 +1,10 @@
 package app.autohitter
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
@@ -14,9 +16,11 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import kotlin.math.abs
-import kotlin.math.min
 
-/** 화면 옆에 떠 있는 설정 창. 접으면 작은 동그란 버튼이 된다. */
+/**
+ * 화면 옆에 떠 있는 작은 설정 창.
+ * 자주 쓰는 것만 위에 두고 나머지는 '고급 설정'에 접어 둔다. 접으면 동그란 버튼이 된다.
+ */
 class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private val ctx = android.view.ContextThemeWrapper(svc, android.R.style.Theme_Material)
     private val cfg = svc.cfg
@@ -28,87 +32,116 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private val ink = 0xFFECF2EE.toInt()
     private val mut = 0xFF9DB0A3.toInt()
     private val line = 0xFF34463B.toInt()
+    private val warn = 0xFFFFB4A8.toInt()
+    private val bg = 0xF2141B22.toInt()
+    private val panelW get() = p(236)
+    private val bubSize get() = p(50)
 
     private var panelView: View? = null
+    private var panelLp: WindowManager.LayoutParams? = null
     private var bubble: TextView? = null
-    private var bubbleY = p(120)
+    private var advancedOpen = false
     private val refreshers = mutableListOf<() -> Unit>()
 
     private lateinit var statusTv: TextView
-    private lateinit var warnTv: TextView
+    private lateinit var hintTv: TextView
     private lateinit var startBtn: TextView
-    private lateinit var regionBtn: TextView
     private lateinit var hitBtn: TextView
-    private lateinit var colorBtn: TextView
+    private lateinit var learnBtn: TextView
+    private lateinit var regionBtn: TextView
+    private lateinit var pickBtn: TextView
+    private lateinit var timingTv: TextView
     private lateinit var swatch: View
-    private lateinit var colorTv: TextView
+    private lateinit var advBox: LinearLayout
+    private lateinit var advBtn: TextView
 
-    fun show() = expand()
+    /** 설정 창 열기 */
+    fun show() {
+        hide()
+        val v = build()
+        val lp = lp(panelW, WindowManager.LayoutParams.WRAP_CONTENT)
+        lp.x = if (cfg.panelX >= 0) cfg.panelX else svc.screenW - panelW - p(8)
+        lp.y = if (cfg.panelY >= 0) cfg.panelY else (svc.screenH * 0.12f).toInt()
+        clamp(lp, panelW, p(200))
+        wm.addView(v, lp)
+        panelView = v
+        panelLp = lp
+        refresh()
+        status()
+    }
 
     fun hide() {
         panelView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         panelView = null
+        panelLp = null
         bubble = null
     }
 
-    private fun lp(w: Int, h: Int, y: Int) = WindowManager.LayoutParams(
+    private fun lp(w: Int, h: Int) = WindowManager.LayoutParams(
         w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
         PixelFormat.TRANSLUCENT,
-    ).apply {
-        gravity = Gravity.TOP or Gravity.END
-        x = 0
-        this.y = y
+    ).apply { gravity = Gravity.TOP or Gravity.START }
+
+    private fun clamp(lp: WindowManager.LayoutParams, w: Int, h: Int) {
+        lp.x = lp.x.coerceIn(0, (svc.screenW - w).coerceAtLeast(0))
+        lp.y = lp.y.coerceIn(0, (svc.screenH - h).coerceAtLeast(0))
     }
 
-    private fun expand() {
-        hide()
-        val v = build()
-        v.measure(
-            View.MeasureSpec.makeMeasureSpec(p(292), View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-        )
-        val maxH = (svc.screenH * 0.82).toInt()
-        val h = min(v.measuredHeight, maxH)
-        val top = ((svc.screenH - h) / 2).coerceAtLeast(p(24))
-        wm.addView(v, lp(p(292), h, top))
-        panelView = v
-        refresh()
-        status()
-    }
-
+    /** 끌어서 옮기기. 살짝 누르면 onTap. */
     @SuppressLint("ClickableViewAccessibility")
-    private fun collapse() {
-        hide()
-        val b = TextView(ctx).apply {
-            text = "⚙"
-            textSize = 22f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = round(if (svc.active) green else 0xEE141B22.toInt(), p(28), line)
-        }
-        var downY = 0f
-        var startY = 0
-        var moved = false
-        b.setOnTouchListener { view, e ->
+    private fun draggable(handle: View, target: () -> View?, lpOf: () -> WindowManager.LayoutParams?, w: () -> Int, h: () -> Int, onTap: () -> Unit, onDrop: (WindowManager.LayoutParams) -> Unit) {
+        var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
+        handle.setOnTouchListener { _, e ->
+            val lp = lpOf() ?: return@setOnTouchListener false
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downY = e.rawY; startY = bubbleY; moved = false }
+                MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = lp.x; sy = lp.y; moved = false }
                 MotionEvent.ACTION_MOVE -> {
-                    val dy = e.rawY - downY
-                    if (abs(dy) > p(8)) moved = true
+                    if (abs(e.rawX - dx) > p(8) || abs(e.rawY - dy) > p(8)) moved = true
                     if (moved) {
-                        bubbleY = (startY + dy).toInt().coerceIn(0, svc.screenH - p(64))
-                        wm.updateViewLayout(view, lp(p(56), p(56), bubbleY))
+                        lp.x = (sx + e.rawX - dx).toInt(); lp.y = (sy + e.rawY - dy).toInt()
+                        clamp(lp, w(), h())
+                        target()?.let { try { wm.updateViewLayout(it, lp) } catch (_: Exception) {} }
                     }
                 }
-                MotionEvent.ACTION_UP -> if (!moved) expand()
+                MotionEvent.ACTION_UP -> if (moved) onDrop(lp) else onTap()
             }
             true
         }
-        wm.addView(b, lp(p(56), p(56), bubbleY))
-        bubble = b
     }
+
+    /** 동그란 버튼으로 접기 */
+    private fun collapse() {
+        hide()
+        val b = TextView(ctx).apply {
+            gravity = Gravity.CENTER
+            textSize = 20f
+            setTextColor(Color.WHITE)
+        }
+        val lp = lp(bubSize, bubSize)
+        lp.x = if (cfg.bubX >= 0) cfg.bubX else svc.screenW - bubSize - p(6)
+        lp.y = if (cfg.bubY >= 0) cfg.bubY else (svc.screenH * 0.3f).toInt()
+        clamp(lp, bubSize, bubSize)
+        draggable(b, { bubble }, { lp }, { bubSize }, { bubSize },
+            onTap = {
+                // 작동 중이면 멈추고 설정 창을 연다.
+                if (svc.active) svc.setActive(false)
+                if (svc.learning || svc.editMode() == GuideView.LEARN) svc.cancelLearn()
+                show()
+            },
+            onDrop = { l ->
+                // 가까운 옆 가장자리에 붙인다.
+                l.x = if (l.x + bubSize / 2 < svc.screenW / 2) p(6) else svc.screenW - bubSize - p(6)
+                try { wm.updateViewLayout(b, l) } catch (_: Exception) {}
+                cfg.bubX = l.x; cfg.bubY = l.y; cfg.save()
+            })
+        wm.addView(b, lp)
+        bubble = b
+        status()
+    }
+
+    // ---------- 작은 부품들 ----------
 
     private fun round(fill: Int, r: Int, stroke: Int? = null) = GradientDrawable().apply {
         setColor(fill)
@@ -120,16 +153,16 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         text = s
         textSize = size
         setTextColor(color)
-        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
-    private fun btn(s: String, onClick: () -> Unit) = TextView(ctx).apply {
+    private fun btn(s: String, size: Float = 13f, onClick: () -> Unit) = TextView(ctx).apply {
         text = s
-        textSize = 14f
+        textSize = size
         gravity = Gravity.CENTER
         setTextColor(ink)
-        minHeight = p(42)
-        setPadding(p(6), p(4), p(6), p(4))
+        minHeight = p(38)
+        setPadding(p(4), p(2), p(4), p(2))
         background = round(Color.TRANSPARENT, p(10), line)
         setOnClickListener { onClick() }
     }
@@ -145,15 +178,14 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
 
     private fun LinearLayout.gap(h: Int) = addView(View(ctx), LinearLayout.LayoutParams(1, p(h)))
 
-    private fun LinearLayout.section(s: String) {
-        gap(14)
-        addView(text(s, 13f, mut, true))
-        gap(4)
+    private fun LinearLayout.label(s: String) {
+        gap(10)
+        addView(text(s, 12f, mut, true))
+        gap(3)
     }
 
-    /** 두 가지 이상 중 하나를 고르는 버튼 줄 */
     private fun LinearLayout.seg(options: List<String>, get: () -> Int, set: (Int) -> Unit) {
-        val btns = options.mapIndexed { i, s -> btn(s) { set(i); cfg.save(); refresh() } }
+        val btns = options.mapIndexed { i, s -> btn(s, 12f) { set(i); cfg.save(); refresh() } }
         addView(rowOf(*btns.toTypedArray()))
         refreshers += {
             btns.forEachIndexed { i, b ->
@@ -162,131 +194,174 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
                 b.setTextColor(if (on) Color.WHITE else ink)
             }
         }
-        gap(4)
+        gap(2)
     }
 
-    /** 이름, 값, −/+ 버튼, 슬라이더 */
-    private fun LinearLayout.seek(
-        label: String, lo: Int, hi: Int, step: Int, fmt: (Int) -> String,
-        get: () -> Int, set: (Int) -> Unit,
-    ) {
-        val value = text("", 14f, green, true)
-        val sb = SeekBar(ctx).apply { max = hi - lo }
-        fun apply(v: Int, fromBar: Boolean) {
-            val c = v.coerceIn(lo, hi)
-            set(c)
-            value.text = fmt(c)
-            if (!fromBar) sb.progress = c - lo
-            cfg.save()
-        }
-        val minus = btn("−") { apply(get() - step, false) }
-        val plus = btn("+") { apply(get() + step, false) }
-        val top = LinearLayout(ctx).apply {
+    private fun LinearLayout.seek(label: String, lo: Int, hi: Int, fmt: (Int) -> String, get: () -> Int, set: (Int) -> Unit) {
+        val value = text("", 12f, green, true)
+        addView(LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(text(label, 14f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(value, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = p(6) })
-            addView(minus, LinearLayout.LayoutParams(p(40), p(36)))
-            addView(plus, LinearLayout.LayoutParams(p(40), p(36)).apply { marginStart = p(4) })
-        }
-        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar?, pr: Int, fromUser: Boolean) {
-                if (fromUser) apply(pr + lo, true)
-            }
-            override fun onStartTrackingTouch(s: SeekBar?) {}
-            override fun onStopTrackingTouch(s: SeekBar?) {}
+            addView(text(label, 12f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(value)
         })
-        addView(top)
+        val sb = SeekBar(ctx).apply {
+            max = hi - lo
+            setPadding(p(6), p(6), p(6), p(6))
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, pr: Int, fromUser: Boolean) {
+                    if (fromUser) { set(pr + lo); value.text = fmt(pr + lo); cfg.save() }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
         addView(sb)
         refreshers += { value.text = fmt(get()); sb.progress = get() - lo }
-        gap(2)
     }
 
     private fun LinearLayout.toggle(label: String, get: () -> Boolean, set: (Boolean) -> Unit) {
         val sw = android.widget.Switch(ctx).apply {
             text = label
-            textSize = 14f
+            textSize = 12f
             setTextColor(ink)
-            minHeight = p(44)
-            setOnCheckedChangeListener { _, on -> set(on); cfg.save() }
+            minHeight = p(38)
+            setOnCheckedChangeListener { _, on -> if (on != get()) { set(on); cfg.save() } }
         }
         addView(sw)
         refreshers += { if (sw.isChecked != get()) sw.isChecked = get() }
     }
 
+    /** 높이가 화면의 일정 비율을 넘으면 스크롤된다. */
+    private class MaxScroll(c: Context, val maxH: () -> Int) : ScrollView(c) {
+        override fun onMeasure(w: Int, h: Int) =
+            super.onMeasure(w, MeasureSpec.makeMeasureSpec(maxH(), MeasureSpec.AT_MOST))
+    }
+
+    // ---------- 화면 구성 ----------
+
     private fun build(): View {
         refreshers.clear()
         val col = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(p(14), p(12), p(14), p(16))
+            setPadding(p(12), p(8), p(12), p(12))
         }
-        val title = text("공 자동 타격기", 18f, ink, true)
-        val fold = btn("접기") { collapse() }
+
+        // 머리줄: 끌어서 창 옮기기 + 접기
+        val title = text("⠿ 공 타격기", 15f, ink, true).apply {
+            minHeight = p(36); gravity = Gravity.CENTER_VERTICAL
+        }
+        val fold = btn("접기", 12f) { collapse() }
         col.addView(LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(fold, LinearLayout.LayoutParams(p(64), p(38)))
+            addView(fold, LinearLayout.LayoutParams(p(52), p(32)))
         })
-        statusTv = text("", 13f, mut)
+        draggable(title, { panelView }, { panelLp }, { panelW }, { panelView?.height ?: p(200) },
+            onTap = {}, onDrop = { l -> cfg.panelX = l.x; cfg.panelY = l.y; cfg.save() })
+
+        statusTv = text("", 12f, mut)
         col.addView(statusTv)
-        warnTv = text("", 13f, 0xFFFFB4A8.toInt())
-        col.addView(warnTv)
-        col.gap(8)
-        startBtn = btn("▶ 시작") { toggleStart() }.apply { textSize = 18f; minHeight = p(52) }
-        col.addView(startBtn)
-
-        col.section("1. 위치 정하기")
-        regionBtn = btn("감지 영역") { edit(GuideView.REGION) }
-        hitBtn = btn("타격 지점") { edit(GuideView.HIT) }
-        col.addView(rowOf(regionBtn, hitBtn))
+        hintTv = text("", 12f, warn, true)
+        col.addView(hintTv)
         col.gap(6)
-        col.addView(btn("감지 영역 지우기 (화면 전체)") {
-            cfg.regL = -1; cfg.regT = -1; cfg.regR = -1; cfg.regB = -1; cfg.save(); refresh()
-        })
 
-        col.section("2. 공 찾는 방법")
-        col.seg(listOf("공 색으로", "움직임으로"), { if (cfg.motion) 1 else 0 }) { cfg.motion = it == 1 }
-        swatch = View(ctx)
-        colorTv = text("", 13f, mut)
-        colorBtn = btn("공 색 찍기") { edit(GuideView.COLOR) }
-        col.addView(LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(swatch, LinearLayout.LayoutParams(p(28), p(28)).apply { marginEnd = p(8) })
-            addView(colorTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(colorBtn, LinearLayout.LayoutParams(p(104), p(40)))
-        })
-        col.gap(4)
-        col.seek("색 허용 범위", 0, 150, 5, { "$it" }, { cfg.tol }) { cfg.tol = it }
-        col.seek("움직임 기준 (낮을수록 민감)", 5, 120, 5, { "$it" }, { cfg.motionThresh }) { cfg.motionThresh = it }
-        col.seek("공 최소 크기", 2, 400, 2, { "${it}px" }, { cfg.minD }) { cfg.minD = it }
-        col.seek("공 최대 크기", 4, 800, 5, { "${it}px" }, { cfg.maxD }) { cfg.maxD = it }
+        startBtn = btn("▶ 시작", 17f) { toggleStart() }.apply { minHeight = p(46) }
+        col.addView(startBtn)
+        col.gap(6)
 
-        col.section("3. 언제 탭할까")
-        col.seg(listOf("지점에 도착", "공이 커지면"), { if (cfg.sizeMode) 1 else 0 }) { cfg.sizeMode = it == 1 }
-        col.seek("타격 지점 범위", 5, 800, 5, { "${it}px" }, { cfg.radius }) { cfg.radius = it }
-        col.seek("목표 공 크기 (커지면 모드)", 5, 800, 5, { "${it}px" }, { cfg.target }) { cfg.target = it }
-        col.seek("타이밍 보정 (+ 빨리, − 늦게)", -300, 300, 5, { if (it > 0) "+${it}ms" else "${it}ms" }, { cfg.offset }) { cfg.offset = it }
-        col.toggle("휘는 공 궤적 예측", { cfg.curve }) { cfg.curve = it }
+        hitBtn = btn("타격 지점") { edit(GuideView.HIT) }
+        learnBtn = btn("공 자동 인식") {
+            if (svc.learning || svc.editMode() == GuideView.LEARN) {
+                svc.cancelLearn(); refresh()
+            } else {
+                svc.startLearn()
+                collapse() // 게임을 할 수 있게 접는다
+            }
+        }
+        col.addView(rowOf(hitBtn, learnBtn))
+        col.gap(6)
+        regionBtn = btn("감지 영역 (선택)", 12f) { edit(GuideView.REGION) }
+        col.addView(regionBtn)
 
-        col.section("4. 탭 방식")
-        col.seek("탭 누르는 시간", 1, 200, 5, { "${it}ms" }, { cfg.hold }) { cfg.hold = it }
-        col.seek("탭 후 쉬는 시간", 50, 2000, 50, { "${it}ms" }, { cfg.cooldown }) { cfg.cooldown = it }
-        col.toggle("화면에 영역·지점 표시", { cfg.guide }) { cfg.guide = it }
+        // 타이밍: 가장 자주 만지는 값이라 밖에 둔다.
+        col.label("타이밍  (늦게 치면 +, 빨리 치면 −)")
+        timingTv = text("", 15f, green, true).apply { gravity = Gravity.CENTER }
+        col.addView(rowOf(
+            btn("−10", 13f) { nudge(-10) }, btn("−1", 13f) { nudge(-1) },
+            timingTv,
+            btn("+1", 13f) { nudge(1) }, btn("+10", 13f) { nudge(10) },
+        ))
 
-        col.gap(14)
-        col.addView(btn("앱 종료") { svc.stopSelf() }.apply { setTextColor(0xFFFFB4A8.toInt()) })
+        col.gap(8)
+        advBtn = btn("고급 설정 ▾", 12f) {
+            advancedOpen = !advancedOpen
+            refresh()
+        }
+        col.addView(advBtn)
+        advBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        buildAdvanced(advBox)
+        col.addView(advBox)
 
-        return ScrollView(ctx).apply {
-            isVerticalScrollBarEnabled = true
-            background = round(0xF0141B22.toInt(), p(16), line)
+        return MaxScroll(ctx) { (svc.screenH * 0.8f).toInt() }.apply {
+            background = round(bg, p(16), line)
             addView(col)
         }
     }
 
+    private fun buildAdvanced(a: LinearLayout) {
+        a.label("공 찾기")
+        a.seg(listOf("공 색으로", "움직임으로"), { if (cfg.motion) 1 else 0 }) { cfg.motion = it == 1 }
+        swatch = View(ctx)
+        pickBtn = btn("공 직접 누르기", 12f) { edit(GuideView.COLOR) }
+        a.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(swatch, LinearLayout.LayoutParams(p(26), p(26)).apply { marginEnd = p(8) })
+            addView(pickBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        })
+        a.gap(4)
+        a.seek("색 허용 범위", 0, 150, { "$it" }, { cfg.tol }) { cfg.tol = it }
+        a.seek("움직임 기준 (낮을수록 민감)", 5, 120, { "$it" }, { cfg.motionThresh }) { cfg.motionThresh = it }
+        a.seek("공 최소 크기", 2, 400, { "${it}px" }, { cfg.minD }) { cfg.minD = it }
+        a.seek("공 최대 크기", 4, 800, { "${it}px" }, { cfg.maxD }) { cfg.maxD = it }
+
+        a.label("언제 탭할까")
+        a.seg(listOf("지점에 도착", "공이 커지면"), { if (cfg.sizeMode) 1 else 0 }) { cfg.sizeMode = it == 1 }
+        a.seek("타격 지점 범위", 5, 800, { "${it}px" }, { cfg.radius }) { cfg.radius = it }
+        a.seek("목표 공 크기 (커지면)", 5, 800, { "${it}px" }, { cfg.target }) { cfg.target = it }
+        a.toggle("휘는 공 궤적 예측", { cfg.curve }) { cfg.curve = it }
+
+        a.label("탭")
+        a.seek("누르는 시간", 1, 200, { "${it}ms" }, { cfg.hold }) { cfg.hold = it }
+        a.seek("탭 후 쉬는 시간", 50, 2000, { "${it}ms" }, { cfg.cooldown }) { cfg.cooldown = it }
+        a.toggle("화면에 영역·지점 표시", { cfg.guide }) { cfg.guide = it }
+
+        a.gap(8)
+        a.addView(rowOf(
+            btn("영역 지우기", 12f) {
+                cfg.regL = -1; cfg.regT = -1; cfg.regR = -1; cfg.regB = -1; cfg.save(); refresh()
+            },
+            btn("지점 가운데로", 12f) {
+                cfg.hitX = -1f; cfg.hitY = -1f; cfg.save(); refresh()
+            },
+            btn("값 초기화", 12f) { cfg.resetTuning(); refresh() },
+        ))
+        a.gap(6)
+        a.addView(btn("앱 종료", 12f) { svc.stopSelf() }.apply { setTextColor(warn) })
+    }
+
+    // ---------- 동작 ----------
+
+    private fun nudge(d: Int) {
+        cfg.offset = (cfg.offset + d).coerceIn(-300, 300)
+        cfg.save()
+        refresh()
+    }
+
     private fun edit(mode: Int) {
         if (svc.active) svc.setActive(false)
+        if (svc.learning) svc.cancelLearn()
         svc.setEdit(if (svc.editMode() == mode) GuideView.NONE else mode)
     }
 
@@ -296,51 +371,58 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             refresh()
             return
         }
-        if (!cfg.hasHit()) {
-            warnTv.text = "먼저 '타격 지점'을 정하세요."
-            return
+        when {
+            TapService.instance == null -> { svc.say("접근성 서비스를 켜야 탭할 수 있어요"); return }
         }
-        if (TapService.instance == null) {
-            warnTv.text = "접근성 서비스가 꺼져 있어요. 앱 첫 화면에서 켜 주세요."
-            return
-        }
+        if (svc.learning) svc.cancelLearn()
         svc.setEdit(GuideView.NONE)
         svc.setActive(true)
         collapse() // 게임을 가리지 않도록 접는다
     }
 
+    /** 지금 해야 할 일 한 줄 (글, 색) */
+    private fun nextStep(): Pair<String, Int> = when {
+        svc.learning || svc.editMode() == GuideView.LEARN -> "공을 찾는 중… 공을 날아오게 하세요" to green
+        TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
+        !cfg.ballSet && !cfg.motion -> "'공 자동 인식'으로 공을 알려 주세요" to warn
+        svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
+        svc.active -> "작동 중 · 동그란 버튼을 누르면 멈춰요" to green
+        else -> "준비 완료! ▶ 시작을 누르세요" to green
+    }
+
     fun refresh() {
-        if (panelView == null) {
-            bubble?.background = round(if (svc.active) green else 0xEE141B22.toInt(), p(28), line)
-            return
-        }
+        if (panelView == null) { status(); return }
         refreshers.forEach { it() }
         val mode = svc.editMode()
-        regionBtn.text = if (mode == GuideView.REGION) "취소" else "감지 영역"
-        hitBtn.text = if (mode == GuideView.HIT) "취소" else "타격 지점"
-        colorBtn.text = if (mode == GuideView.COLOR) "취소" else "공 색 찍기"
+        hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점\n(지금: 가운데)"
+        learnBtn.text = if (svc.learning || mode == GuideView.LEARN) "인식 취소" else "공 자동 인식"
+        regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓ (다시 그리기)" else "감지 영역 (선택)"
+        pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
+        learnBtn.background = round(Color.TRANSPARENT, p(10), if (cfg.ballSet) green else line)
         startBtn.text = if (svc.active) "■ 정지" else "▶ 시작"
         startBtn.background = round(if (svc.active) 0xFF3A4A40.toInt() else red, p(12))
         startBtn.setTextColor(Color.WHITE)
-        swatch.background = round(0xFF000000.toInt() or cfg.color, p(14), Color.WHITE)
-        colorTv.text = String.format("#%06X", cfg.color)
+        timingTv.text = if (cfg.offset > 0) "+${cfg.offset}" else "${cfg.offset}"
+        swatch.background = round(0xFF000000.toInt() or cfg.color, p(13), Color.WHITE)
+        advBox.visibility = if (advancedOpen) View.VISIBLE else View.GONE
+        advBtn.text = if (advancedOpen) "고급 설정 ▴" else "고급 설정 ▾"
+        status()
     }
 
     fun status() {
-        val b = bubble
-        if (b != null) {
-            b.background = round(if (svc.active) green else 0xEE141B22.toInt(), p(28), line)
+        bubble?.let { b ->
+            val busy = svc.learning || svc.editMode() == GuideView.LEARN
+            b.text = if (svc.active) "■" else if (busy) "…" else "⚙"
+            b.background = round(if (svc.active) green else bg, p(25), if (svc.active) Color.WHITE else line)
             return
         }
         if (panelView == null) return
-        val st = if (svc.active) "작동 중" else "대기"
-        statusTv.text = "$st · ${svc.fps.toInt()} FPS · 공 ${if (svc.seen) "보임" else "없음"} · 탭 ${svc.taps}회"
-        val w = when {
-            TapService.instance == null -> "접근성 서비스가 꺼져 있어요."
-            !cfg.hasHit() -> "'타격 지점'을 정해 주세요."
-            svc.tapFailed -> "탭을 보내지 못했어요. 접근성 서비스를 확인하세요."
-            else -> ""
+        val st = if (svc.active) "● 작동 중" else "○ 대기"
+        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"} · 탭 ${svc.taps} · ${svc.fps.toInt()}fps"
+        val (msg, color) = nextStep()
+        if (hintTv.text.toString() != msg) {
+            hintTv.text = msg
+            hintTv.setTextColor(color)
         }
-        if (warnTv.text.toString() != w) warnTv.text = w
     }
 }

@@ -25,6 +25,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         const val REGION = 1
         const val HIT = 2
         const val COLOR = 3
+        const val LEARN = 4   // 공 자동 인식 중 (터치는 게임으로 통과)
     }
 
     var mode = NONE
@@ -45,8 +46,11 @@ class GuideView(private val svc: CaptureService) : View(svc) {
     private val ballPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 1.5f * dp; color = 0xFF4DFF88.toInt()
     }
+    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 3 * dp; color = 0xFFFFD84D.toInt()
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt(); textSize = 16 * dp; textAlign = Paint.Align.CENTER; isFakeBoldText = true
+        color = 0xFFFFFFFF.toInt(); textSize = 14 * dp; textAlign = Paint.Align.CENTER; isFakeBoldText = true
     }
     private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE0141B22.toInt() }
 
@@ -75,7 +79,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
     fun setMode(m: Int, wm: WindowManager) {
         mode = m
         drag = null
-        try { wm.updateViewLayout(this, params(m != NONE)) } catch (_: Exception) {}
+        try { wm.updateViewLayout(this, params(m == REGION || m == HIT || m == COLOR)) } catch (_: Exception) {}
         invalidate()
     }
 
@@ -93,9 +97,8 @@ class GuideView(private val svc: CaptureService) : View(svc) {
             } else if (cfg.hasRegion()) {
                 c.drawRect(cfg.regL.toFloat(), cfg.regT.toFloat(), cfg.regR.toFloat(), cfg.regB.toFloat(), regionPaint)
             }
-            if (cfg.hasHit()) {
-                val x = cfg.hitX
-                val y = cfg.hitY
+            run {
+                val (x, y) = svc.hitPoint()
                 if (!cfg.sizeMode) c.drawCircle(x, y, cfg.radius.toFloat(), hitPaint)
                 val k = 12 * dp
                 c.drawLine(x - k, y, x - 3 * dp, y, crossPaint)
@@ -108,16 +111,25 @@ class GuideView(private val svc: CaptureService) : View(svc) {
                 svc.lastBall?.let { c.drawCircle(it.x, it.y, it.r + 6 * dp, ballPaint) }
             }
         }
+        // 탭한 순간 타격 지점이 잠깐 번쩍인다.
+        val since = (System.nanoTime() - svc.lastTapNs) / 1e6
+        if (since < 250) {
+            val (fx, fy) = svc.hitPoint()
+            flashPaint.alpha = (255 * (1 - since / 250)).toInt()
+            c.drawCircle(fx, fy, (14 + since / 8).toFloat() * dp, flashPaint)
+            postInvalidateOnAnimation()
+        }
         val msg = when (mode) {
-            REGION -> "공이 날아오는 영역을 손가락으로 끌어서 그리세요"
-            HIT -> "공을 칠 지점(탭할 위치)을 누르세요"
-            COLOR -> "화면에 보이는 공을 누르면 그 색을 기억해요"
-            else -> null
+            REGION -> "공이 날아오는 부분을 끌어서 그리세요"
+            HIT -> "공을 칠 곳(탭할 곳)을 누르세요"
+            COLOR -> "화면에 보이는 공을 누르세요"
+            LEARN -> "공이 한 번 날아오게 해 주세요 (찾는 중…)"
+            else -> if (System.nanoTime() < svc.noticeUntilNs) svc.notice else null
         }
         if (msg != null) {
             val cx = svc.screenW / 2f
             val y = 110 * dp
-            val tw = textPaint.measureText(msg) + 32 * dp
+            val tw = min(textPaint.measureText(msg) + 32 * dp, svc.screenW - 16 * dp)
             c.drawRoundRect(cx - tw / 2, y - 26 * dp, cx + tw / 2, y + 14 * dp, 12 * dp, 12 * dp, boxPaint)
             c.drawText(msg, cx, y, textPaint)
         }
@@ -126,7 +138,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (mode == NONE) return false
+        if (mode == NONE || mode == LEARN) return false
         val cfg = svc.cfg
         val x = e.rawX
         val y = e.rawY

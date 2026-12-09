@@ -44,26 +44,33 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
         a11yState = text("", 14f, 0xFFB7C7BC.toInt())
-        col.addView(step(
+        val a11yCard = step(
             "2. 접근성 서비스 켜기",
-            "탭을 대신 보내는 데 필요해요. 설정 > 접근성 > 설치된 앱 > '공 자동 타격기 (자동 탭)'을 켜세요.\n" +
-                "Android 13 이상에서 '제한된 설정' 때문에 켜지지 않으면: 설정 > 애플리케이션 > 공 자동 타격기 > 오른쪽 위 ⋮ > '제한된 설정 허용' 후 다시 켜세요.",
+            "자동으로 탭하는 데 필요해요. 설정 > 접근성 > 설치된 앱 > '공 자동 타격기 (자동 탭)'을 켜세요.",
             a11yState, "접근성 설정 열기",
-        ) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+        ) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        a11yCard.addView(text(
+            "'앱의 액세스가 거부됨'이 뜨면: 아래 버튼 > 오른쪽 위 ⋮ > '제한된 설정 허용'을 누른 뒤 다시 켜세요.",
+            13f, 0xFFB7C7BC.toInt(),
+        ))
+        a11yCard.addView(space(6))
+        a11yCard.addView(button("앱 정보 열기 (제한된 설정 허용)", 0xFF34463B.toInt()) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        })
+        col.addView(a11yCard)
 
         col.addView(text("3. 실행", 17f, Color.WHITE, true))
-        col.addView(text("화면 녹화 허용 창이 뜨면 '전체 화면'을 고르고 시작하세요. 그다음 게임을 켜면 옆에 설정 창이 떠 있어요.", 14f, 0xFFB7C7BC.toInt()))
+        col.addView(text("화면 녹화 창이 뜨면 '전체 화면'을 고르세요. 그다음 게임을 켜면 옆에 작은 설정 창이 떠 있어요.", 14f, 0xFFB7C7BC.toInt()))
         col.addView(space(8))
         runBtn = button("▶ 실행하기", 0xFFE3392B.toInt()) { run() }
         col.addView(runBtn)
         col.addView(space(24))
         col.addView(text(
-            "사용 순서\n" +
-                "① 설정 창의 '감지 영역'으로 공이 날아오는 부분을 그려요.\n" +
-                "② '타격 지점'으로 공을 칠 위치를 눌러요.\n" +
-                "③ 공이 보일 때 '공 색 찍기'로 공을 눌러요. 색이 자주 바뀌면 '움직임으로'를 고르세요.\n" +
-                "④ 공이 지나갈 때 초록 원이 공을 따라다니는지 확인하고, ▶ 시작을 눌러요.\n" +
-                "⑤ 늘 늦게 치면 '타이밍 보정'을 + 쪽으로, 빨리 치면 − 쪽으로 옮겨요.\n\n" +
+            "사용 방법 (게임 화면에서)\n" +
+                "① 옆 설정 창의 '공 자동 인식'을 누르고 공이 한 번 날아오게 하세요. 공 색과 크기를 알아서 맞춰요.\n" +
+                "② ▶ 시작을 누르면 공이 화면 가운데에 올 때 탭해요. 다른 곳을 치려면 '타격 지점'으로 바꾸세요.\n" +
+                "③ 늦게 치면 타이밍을 +, 빨리 치면 − 쪽으로 조금씩 옮기세요.\n" +
+                "④ 멈추려면 동그란 버튼을 누르세요. 버튼과 설정 창은 끌어서 옮길 수 있어요.\n\n" +
                 "온라인 대전 게임에서 자동 입력을 쓰면 게임 규정에 따라 제재를 받을 수 있어요.",
             14f, 0xFFB7C7BC.toInt(),
         ))

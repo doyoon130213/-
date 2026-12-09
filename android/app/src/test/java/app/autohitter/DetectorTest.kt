@@ -118,6 +118,39 @@ class DetectorTest {
     }
 
     @Test
+    fun measuresTappedBall() {
+        val px = frame(200.0, 150.0, 12.0, Random(5))
+        val b = Px.measureBlob(px, w, w, h, 203, 148, 40, 100)
+        assertNotNull(b)
+        assertEquals(200f, b!!.x, 1f)
+        assertEquals(12f, b.r, 1.5f)
+        assertEquals(0xFAFAF5, Px.avgColor(px, w, w, h, 200, 150))
+        // 잔디(배경)를 누르면 너무 커서 null
+        assertNull(Px.measureBlob(px, w, w, h, 50, 250, 40, 60))
+    }
+
+    @Test
+    fun learnsBallFromMotion() {
+        val d = Detector()
+        val learner = BallLearner(minSpeed = 80.0)
+        val p = DetectParams(true, 0, 0, 30, 4f, 90f)
+        val rnd = Random(6)
+        d.detect(frame(-100.0, 150.0, 10.0, rnd), w, 0, 0, w, h, p, null) // 배경
+        var res: Pair<Int, Float>? = null
+        var t = 0.0
+        while (res == null && t < 1.0) {
+            t += 1.0 / 30
+            val px = frame(380 - 500 * t, 150.0, 10.0, rnd)
+            val b = d.detect(px, w, 0, 0, w, h, p, null)
+            val c = if (b != null) Px.avgColor(px, w, w, h, b.x.toInt(), b.y.toInt()) else 0
+            res = learner.add(t, b, c)
+        }
+        assertNotNull(res)
+        assertEquals(0xFAFAF5, res!!.first)
+        assertEquals(20f, res.second, 3f)
+    }
+
+    @Test
     fun predictsSizeArrival() {
         val tr = Tracker()
         // 지름이 초당 100px씩 커지는 다가오는 공. 지름 60px이 되는 시각 = 0.5초
