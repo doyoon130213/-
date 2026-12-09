@@ -377,8 +377,11 @@ class DetectorTest {
 
     private class GhostRun(val taps: List<TapPlan>, val eng: Engine, val rec: Recorder)
 
-    /** 노란 원(유령 공)이 투구 전에 도착 자리에 뜨고, 공을 던지면 사라지는 장면 3개를 엔진에 넣는다. */
-    private fun runGhostPitches(offset: Double, fps: Double): GhostRun {
+    /**
+     * 노란 원(유령 공)이 투구 전에 도착 자리에 뜨고, 공을 던지면 사라지는 장면 3개를 엔진에 넣는다.
+     * breakX: 변화구처럼 마지막에 옆으로 휘는 양(px). 공은 처음엔 노란 원에서 그만큼 비껴간 곳을 향해 온다.
+     */
+    private fun runGhostPitches(offset: Double, fps: Double, breakX: Double = 0.0): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
@@ -407,8 +410,9 @@ class DetectorTest {
                 val z = 7.0 - 6.0 * s
                 if (z > 0.6) {
                     val x0 = 150.0; val y0 = 120.0
-                    val bx = x0 + (ax - x0) * (7.0 / z - 1) / 6.0
-                    val by = y0 + (ay - y0) * (7.0 / z - 1) / 6.0
+                    val f = (7.0 / z - 1) / 6.0
+                    val bx = x0 + (ax - breakX - x0) * f + breakX * f * s * s * s
+                    val by = y0 + (ay - y0) * f
                     disk(bx, by, ar / z, 0xFFFAFAFA.toInt())
                 }
             }
@@ -455,6 +459,22 @@ class DetectorTest {
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 변화구(슬라이더): 공이 처음엔 노란 원 옆을 향해 곧게 오다가 마지막에 휘어 노란 원에 들어온다.
+     * 궤적만 이어 보면 노란 원을 비껴가지만, 크기(깊이)로 제때 쳐야 한다(+150ms, 30·60fps).
+     * (예전에는 궤적이 노란 원을 지날 때까지 기다리다 40~80ms 늦게 쳤다)
+     */
+    @Test
+    fun engineHitsLateBreakingBall() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, breakX = 45.0).taps
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.04)
             }
         }
     }

@@ -237,6 +237,8 @@ class Engine {
      *  - 크기: 공이 도착 크기가 되는 순간. 도착 크기는 이 자리에서 배운 크기 → 노란 원 × 배운 비율 → 노란 원 × 1.25 → 기본값 순.
      *    (노란 원은 도착할 때 공보다 작게 그려진다: 사진에서 노란 원 45px, 도착 직전 공 54px)
      * 둘 다 있으면 각자 얼마나 믿을 만한지(화면 속 빠르기, 커지는 빠르기)로 가중 평균한다.
+     *  - 변화구: 지금 궤적을 이어 봐도 노란 원과 어긋나면(아직 덜 꺾임) 위치는 버리고 크기(깊이)로만 잡는다.
+     *    공이 옆·아래로 꺾여도 다가오는 깊이는 그대로라서 크기로는 제때 잡힌다.
      */
     private fun planApproach(cur: Tracker, g: Marker?, h: Marker?, c: EngineCfg): Plan? {
         if (!approaching(cur, g?.r?.toDouble() ?: (c.targetD / 2.0))) return null
@@ -282,18 +284,32 @@ class Engine {
 
         // 노란 원 자리에 오는 순간(화면에서 실제로 그쪽으로 움직이는 공일 때만)
         var sPos: Double? = null
+        var posD = Double.MAX_VALUE
+        // 지금 궤적이 노란 원과 어긋나는지(아직 덜 꺾인 변화구일 때 그렇다)
+        var bends = false
         if (pos != null) {
             val (s, d) = p.closest(pos.x.toDouble(), pos.y.toDouble(), -0.25, end)
             val gate = max(if (pos.solid) pos.r * 1.5f else pos.r * 0.6f, c.unit * 0.04f).toDouble()
             // 그 순간 공 크기도 도착 크기쯤이어야 한다(멀리 내다본 궤적이 엉뚱하게 지나가는 것 막기)
             val rAt = p.r(s)
             val sizeOk = rAt > rRef * 0.6 && rAt < rRef * 1.8
-            if (d <= gate && s < end - 0.002 && p.speed(s) >= c.unit * 0.3 && sizeOk) sPos = s
+            val moving = p.speed(s) >= c.unit * 0.3
+            if (d <= gate && s < end - 0.002 && moving && sizeOk) { sPos = s; posD = d } else if (moving) bends = true
         }
+        val posSig = if (pos?.solid == true) max(2.0, 0.08 * pos.r) else max(3.0, 0.25 * (pos?.r ?: 0f))
+        // 변화구는 지금 궤적을 이어 봐도 노란 원을 지나지 않거나(아직 안 꺾임) 엉뚱한 때 지난다.
+        // 위치로 잡은 때가 크기(깊이)로 잡은 때와 너무 다르면 위치는 버리고 크기로만 잡는다.
+        // (깊이는 공이 옆·아래로 꺾여도 그대로라서 변화구도 크기로는 맞게 잡힌다)
+        if (sPos != null && sSize != null) {
+            val sdP = posSig / max(p.speed(sPos), 1.0)
+            val sdS = relSig / max(p.growth(sSize), 0.5)
+            if (abs(sPos - sSize) > 3 * hypot(sdP, sdS) + 0.015) { sPos = null; bends = true }
+        }
+        // 크기로 잡은 도착 순간에 (지금 궤적을 그대로 이은) 공이 노란 원에서 한참 벗어나 있어도 변화구다
+        if (g != null && sSize != null && hypot(p.x(sSize) - g.x, p.y(sSize) - g.y) > max(g.r * 1.2, c.unit * 0.02)) bends = true
 
         val s = when {
             sPos != null && sSize != null -> {
-                val posSig = if (pos!!.solid) max(2.0, 0.08 * pos.r) else max(3.0, 0.25 * pos.r)
                 val vp = (posSig / max(p.speed(sPos), 1.0)).let { it * it }
                 val vs = (relSig / max(p.growth(sSize), 0.5)).let { it * it }
                 (sPos / vp + sSize / vs) / (1 / vp + 1 / vs)
@@ -302,16 +318,29 @@ class Engine {
             sSize != null -> sSize
             else -> return null
         }
-        // 노란 원(진한 원)이 있으면, 도착하는 순간 공이 그 자리에 있어야 한다(아니면 이 공이 아니거나 투수 몸 등).
-        if (g != null && hypot(p.x(s) - g.x, p.y(s) - g.y) > max(g.r * 0.8, c.unit * 0.0125)) return null
+        // 위치로는 못 잡고 크기로만 잡을 때: 공이 아직 점처럼 작으면 크기 재기가 들쭉날쭉해 예측이 크게 빗나간다
+        // (투수 몸 앞에서는 공이 흐려 작게 재진다). 조금 더 커질 때까지 기다린다.
+        //  - 변화구(궤적이 노란 원과 어긋남): 직구보다 느리게 오므로 도착 크기의 30%까지 기다려도 늦지 않다.
+        //  - 노란 원이 있는데 위치로 못 잡은 공(화면 정면으로 오는 공): 25%
+        //  - 노란 원이 없을 때: 20%
+        val minFrac = when {
+            bends -> MIN_PLAN_FRAC_BEND
+            g != null -> MIN_PLAN_FRAC_GHOST
+            else -> MIN_PLAN_FRAC
+        }
+        if (sPos == null && cur.last()!!.r < rRef * minFrac) return null
+        // 노란 원(진한 원)이 있으면 공이 대략 그쪽으로 와야 한다. 변화구는 마지막에 꺾여 들어오므로 넉넉하게 본다.
+        if (g != null && hypot(p.x(s) - g.x, p.y(s) - g.y) > max(g.r * 6.0, c.unit * 0.15)) return null
         val why = when {
             sPos != null && sSize != null -> "위치+$sizeWhy"
             sPos != null -> "위치"
+            bends -> "$sizeWhy·변화구"
             else -> sizeWhy
         }
-        // 노란 원 자리를 지나는 순간이 또렷하면(화면에서 빨리 움직이고 궤적이 반듯하면) 그때 공 크기를 배운다.
+        // 노란 원 자리를 지나는 순간이 또렷하면(궤적이 노란 원 한가운데를 지나고, 화면에서 빨리 움직이고, 반듯하면)
+        // 그때 공 크기를 배운다. 변화구처럼 궤적이 비껴가는 공에서는 배우지 않는다.
         var learn: DoubleArray? = null
-        if (g != null && sPos != null && p.speed(sPos) >= c.unit * 0.4 && cur.sizeFitErr() < 0.08) {
+        if (g != null && sPos != null && posD <= g.r * 0.5 && p.speed(sPos) >= c.unit * 0.4 && cur.sizeFitErr() < 0.08) {
             val rArr = p.r(sPos)
             if (rArr > g.r * 0.6 && rArr < g.r * 2.5) learn = doubleArrayOf(g.x.toDouble(), g.y.toDouble(), rArr, g.r.toDouble())
         }
@@ -410,5 +439,9 @@ class Engine {
         const val GHOST_TO_BALL = 1.25
         /** 탭을 계획하려면 처음 본 뒤로 이만큼 커져 있어야 한다 */
         const val MIN_PLAN_GROWTH = 1.6
+        /** 크기로만 탭을 계획하려면 공이 도착 크기의 이만큼은 되어야 한다(변화구는 BEND) */
+        const val MIN_PLAN_FRAC = 0.2
+        const val MIN_PLAN_FRAC_GHOST = 0.25
+        const val MIN_PLAN_FRAC_BEND = 0.3
     }
 }
