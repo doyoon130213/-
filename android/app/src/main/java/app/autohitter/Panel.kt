@@ -7,8 +7,10 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -19,7 +21,8 @@ import kotlin.math.abs
 
 /**
  * 화면 옆에 떠 있는 작은 설정 창.
- * 자주 쓰는 것만 위에 두고 나머지는 '고급 설정'에 접어 둔다. 접으면 동그란 버튼이 된다.
+ * 늘 보이는 것은 시작/정지·타이밍·기록 저장뿐이고, 나머지는 '설정'에(더 드문 것은 그 안의 '고급 설정'에) 접어 둔다.
+ * 줄이면 시작/정지 버튼 하나만 남는다: 누르면 시작/정지, 길게 누르면 메뉴, 끌면 옮기기.
  */
 class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private val ctx = android.view.ContextThemeWrapper(svc, android.R.style.Theme_Material)
@@ -35,12 +38,15 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private val warn = 0xFFFFB4A8.toInt()
     private val bg = 0xF2141B22.toInt()
     private val panelW get() = p(236)
-    private val bubSize get() = p(50)
+    private val miniW get() = p(92)
+    private val miniH get() = p(44)
 
     private var panelView: View? = null
     private var panelLp: WindowManager.LayoutParams? = null
-    private var bubble: TextView? = null
+    private var mini: TextView? = null
+    private var settingsOpen = false
     private var advancedOpen = false
+    private var miniHinted = false
     private val refreshers = mutableListOf<() -> Unit>()
 
     private lateinit var statusTv: TextView
@@ -53,6 +59,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private lateinit var pickBtn: TextView
     private lateinit var timingTv: TextView
     private lateinit var swatch: View
+    private lateinit var setBox: LinearLayout
+    private lateinit var setBtn: TextView
+    private lateinit var detailTv: TextView
     private lateinit var advBox: LinearLayout
     private lateinit var advBtn: TextView
     private lateinit var learnedTv: TextView
@@ -60,6 +69,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     /** 설정 창 열기 */
     fun show() {
         hide()
+        // 열 때마다 간단한 창으로. 처음 설정이 남아 있을 때만 '설정'을 펼쳐 둔다.
+        settingsOpen = !ready()
+        advancedOpen = false
         val v = build()
         val lp = lp(panelW, WindowManager.LayoutParams.WRAP_CONTENT)
         lp.x = if (cfg.panelX >= 0) cfg.panelX else svc.screenW - panelW - p(8)
@@ -74,10 +86,10 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
 
     fun hide() {
         panelView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        mini?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         panelView = null
         panelLp = null
-        bubble = null
+        mini = null
     }
 
     private fun lp(w: Int, h: Int) = WindowManager.LayoutParams(
@@ -91,56 +103,109 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         lp.y = lp.y.coerceIn(0, (svc.screenH - h).coerceAtLeast(0))
     }
 
-    /** 끌어서 옮기기. 살짝 누르면 onTap. */
+    /** 끌어서 옮기기. 살짝 누르면 onTap, 움직이지 않고 오래 누르면 onLong(있을 때). */
     @SuppressLint("ClickableViewAccessibility")
-    private fun draggable(handle: View, target: () -> View?, lpOf: () -> WindowManager.LayoutParams?, w: () -> Int, h: () -> Int, onTap: () -> Unit, onDrop: (WindowManager.LayoutParams) -> Unit) {
-        var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
+    private fun draggable(
+        handle: View, target: () -> View?, lpOf: () -> WindowManager.LayoutParams?, w: () -> Int, h: () -> Int,
+        onTap: () -> Unit, onDrop: (WindowManager.LayoutParams) -> Unit, onLong: (() -> Unit)? = null,
+    ) {
+        var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false; var longDone = false
+        val long = Runnable {
+            if (moved) return@Runnable
+            longDone = true
+            handle.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            onLong?.invoke()
+        }
         handle.setOnTouchListener { _, e ->
             val lp = lpOf() ?: return@setOnTouchListener false
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = lp.x; sy = lp.y; moved = false }
+                MotionEvent.ACTION_DOWN -> {
+                    dx = e.rawX; dy = e.rawY; sx = lp.x; sy = lp.y; moved = false; longDone = false
+                    if (onLong != null) handle.postDelayed(long, ViewConfiguration.getLongPressTimeout().toLong())
+                }
                 MotionEvent.ACTION_MOVE -> {
-                    if (abs(e.rawX - dx) > p(8) || abs(e.rawY - dy) > p(8)) moved = true
+                    if (!longDone && (abs(e.rawX - dx) > p(8) || abs(e.rawY - dy) > p(8))) {
+                        moved = true
+                        handle.removeCallbacks(long)
+                    }
                     if (moved) {
                         lp.x = (sx + e.rawX - dx).toInt(); lp.y = (sy + e.rawY - dy).toInt()
                         clamp(lp, w(), h())
                         target()?.let { try { wm.updateViewLayout(it, lp) } catch (_: Exception) {} }
                     }
                 }
-                MotionEvent.ACTION_UP -> if (moved) onDrop(lp) else onTap()
+                MotionEvent.ACTION_UP -> {
+                    handle.removeCallbacks(long)
+                    if (!longDone) { if (moved) onDrop(lp) else onTap() }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    handle.removeCallbacks(long)
+                    if (moved) onDrop(lp)
+                }
             }
             true
         }
     }
 
-    /** 동그란 버튼으로 접기 */
+    /**
+     * 줄이기: 시작/정지 버튼 하나만 남긴다.
+     * 누르면 시작/정지, 길게 누르면 메뉴(작동 중이면 멈추고 연다), 끌면 옮긴다(놓으면 가까운 옆 가장자리에 붙는다).
+     */
     private fun collapse() {
         hide()
+        // 그리던 중이면(감지 영역 등) 그만둔다. 그대로 두면 화면 전체가 터치를 막는다.
+        val m = svc.editMode()
+        if (m != GuideView.NONE && m != GuideView.LEARN) svc.setEdit(GuideView.NONE)
         val b = TextView(ctx).apply {
             gravity = Gravity.CENTER
-            textSize = 20f
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }
-        val lp = lp(bubSize, bubSize)
-        lp.x = if (cfg.bubX >= 0) cfg.bubX else svc.screenW - bubSize - p(6)
+        val lp = lp(miniW, miniH)
+        lp.x = if (cfg.bubX >= 0) cfg.bubX else svc.screenW
         lp.y = if (cfg.bubY >= 0) cfg.bubY else (svc.screenH * 0.3f).toInt()
-        clamp(lp, bubSize, bubSize)
-        draggable(b, { bubble }, { lp }, { bubSize }, { bubSize },
-            onTap = {
-                // 작동 중이면 멈추고 설정 창을 연다.
-                if (svc.active) svc.setActive(false)
-                if (svc.learning || svc.editMode() == GuideView.LEARN) svc.cancelLearn()
-                show()
-            },
+        clamp(lp, miniW, miniH)
+        toEdge(lp)
+        draggable(b, { mini }, { lp }, { miniW }, { miniH },
+            onTap = { miniTap() },
+            onLong = { openMenu() },
             onDrop = { l ->
-                // 가까운 옆 가장자리에 붙인다.
-                l.x = if (l.x + bubSize / 2 < svc.screenW / 2) p(6) else svc.screenW - bubSize - p(6)
+                toEdge(l)
                 try { wm.updateViewLayout(b, l) } catch (_: Exception) {}
                 cfg.bubX = l.x; cfg.bubY = l.y; cfg.save()
             })
         wm.addView(b, lp)
-        bubble = b
+        mini = b
         status()
+        if (!miniHinted && !learnBusy()) {
+            miniHinted = true
+            svc.say("누르면 시작·정지, 길게 누르면 메뉴", 4000)
+        }
+    }
+
+    /** 가까운 옆 가장자리에 붙인다 */
+    private fun toEdge(l: WindowManager.LayoutParams) {
+        l.x = if (l.x + miniW / 2 < svc.screenW / 2) p(6) else (svc.screenW - miniW - p(6)).coerceAtLeast(0)
+    }
+
+    private fun learnBusy() = svc.learning || svc.editMode() == GuideView.LEARN
+
+    /** 작은 버튼을 눌렀을 때: 시작/정지(공 자동 인식 중이면 그만두고 메뉴로) */
+    private fun miniTap() {
+        when {
+            learnBusy() -> { svc.cancelLearn(); show(); return }
+            svc.active -> svc.setActive(false)
+            else -> start()
+        }
+        status()
+    }
+
+    /** 메뉴 열기. 메뉴가 게임 화면을 가리면 인식을 방해할 수 있어 작동 중이면 멈춘다. */
+    private fun openMenu() {
+        if (svc.active) svc.setActive(false)
+        if (learnBusy()) svc.cancelLearn()
+        show()
     }
 
     // ---------- 작은 부품들 ----------
@@ -248,16 +313,16 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             setPadding(p(12), p(8), p(12), p(12))
         }
 
-        // 머리줄: 끌어서 창 옮기기 + 접기
+        // 머리줄: 끌어서 창 옮기기 + 줄이기(시작/정지 버튼만 남긴다)
         val title = text("⠿ 공 타격기", 15f, ink, true).apply {
             minHeight = p(36); gravity = Gravity.CENTER_VERTICAL
         }
-        val fold = btn("접기", 12f) { collapse() }
+        val fold = btn("줄이기", 12f) { collapse() }
         col.addView(LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(fold, LinearLayout.LayoutParams(p(52), p(32)))
+            addView(fold, LinearLayout.LayoutParams(p(60), p(32)))
         })
         draggable(title, { panelView }, { panelLp }, { panelW }, { panelView?.height ?: p(200) },
             onTap = {}, onDrop = { l -> cfg.panelX = l.x; cfg.panelY = l.y; cfg.save() })
@@ -270,28 +335,6 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
 
         startBtn = btn("▶ 시작", 17f) { toggleStart() }.apply { minHeight = p(46) }
         col.addView(startBtn)
-        col.gap(6)
-
-        hitBtn = btn("타격 지점") { edit(GuideView.HIT) }
-        learnBtn = btn("공 자동 인식") {
-            if (svc.learning || svc.editMode() == GuideView.LEARN) {
-                svc.cancelLearn(); refresh()
-            } else {
-                svc.startLearn()
-                collapse() // 게임을 할 수 있게 접는다
-            }
-        }
-        col.addView(rowOf(hitBtn, learnBtn))
-        col.gap(6)
-        regionBtn = btn("감지 영역", 12f) { edit(GuideView.REGION) }
-        col.addView(regionBtn)
-
-        // 볼 거르기: 공이 들어올 자리(노란 원, 없으면 궤적)가 스트라이크 존 밖이면 치지 않는다.
-        col.label("볼 거르기")
-        zoneBtn = btn("스트라이크 존", 12f) { edit(GuideView.ZONE) }
-        col.addView(zoneBtn)
-        col.toggle("볼은 안 치기 (존 밖 전부)", { cfg.skipBall }) { cfg.skipBall = it; refresh() }
-        col.toggle("낮은 볼은 안 치기 (존 아래)", { cfg.skipLow }) { cfg.skipLow = it; refresh() }
 
         // 타이밍: 가장 자주 만지는 값이라 밖에 둔다.
         col.label("타이밍  (늦게 치면 +, 빨리 치면 −)")
@@ -301,23 +344,60 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             timingTv,
             btn("+1", 13f) { nudge(1) }, btn("+10", 13f) { nudge(10) },
         ))
-        col.gap(6)
-        col.addView(btn("📷 마지막 공 기록 저장", 12f) { svc.saveRecord() })
-
         col.gap(8)
-        advBtn = btn("고급 설정 ▾", 12f) {
-            advancedOpen = !advancedOpen
+        setBtn = btn("설정 ▾", 12f) {
+            settingsOpen = !settingsOpen
             refresh()
         }
-        col.addView(advBtn)
-        advBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        buildAdvanced(advBox)
-        col.addView(advBox)
+        col.addView(rowOf(btn("📷 기록 저장", 12f) { svc.saveRecord() }, setBtn))
+
+        // 나머지는 전부 '설정' 안에 접어 둔다.
+        setBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        buildSettings(setBox)
+        col.addView(setBox)
 
         return MaxScroll(ctx) { (svc.screenH * 0.8f).toInt() }.apply {
             background = round(bg, p(16), line)
             addView(col)
         }
+    }
+
+    private fun buildSettings(s: LinearLayout) {
+        s.label("처음 설정")
+        regionBtn = btn("감지 영역", 12f) { edit(GuideView.REGION) }
+        learnBtn = btn("공 자동 인식", 12f) {
+            if (learnBusy()) {
+                svc.cancelLearn(); refresh()
+            } else {
+                svc.startLearn()
+                collapse() // 게임을 할 수 있게 줄인다
+            }
+        }
+        s.addView(rowOf(regionBtn, learnBtn))
+        s.gap(6)
+        hitBtn = btn("타격 지점", 12f) { edit(GuideView.HIT) }
+        s.addView(hitBtn)
+
+        // 볼 거르기: 공이 들어올 자리(노란 원, 없으면 궤적)가 스트라이크 존 밖이면 치지 않는다.
+        s.label("볼 거르기")
+        zoneBtn = btn("스트라이크 존", 12f) { edit(GuideView.ZONE) }
+        s.addView(zoneBtn)
+        s.toggle("볼은 안 치기 (존 밖 전부)", { cfg.skipBall }) { cfg.skipBall = it; refresh() }
+        s.toggle("낮은 볼은 안 치기 (존 아래)", { cfg.skipLow }) { cfg.skipLow = it; refresh() }
+
+        s.label("자세한 상태")
+        detailTv = text("", 12f, mut)
+        s.addView(detailTv)
+
+        s.gap(8)
+        advBtn = btn("고급 설정 ▾", 12f) {
+            advancedOpen = !advancedOpen
+            refresh()
+        }
+        s.addView(advBtn)
+        advBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        buildAdvanced(advBox)
+        s.addView(advBox)
     }
 
     private fun buildAdvanced(a: LinearLayout) {
@@ -392,31 +472,38 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         svc.setEdit(if (svc.editMode() == mode) GuideView.NONE else mode)
     }
 
+    /** 작동 시작. 접근성 서비스가 꺼져 있으면 탭을 못 보내니 시작하지 않는다. */
+    private fun start(): Boolean {
+        if (TapService.instance == null) { svc.say("접근성 서비스를 켜야 탭할 수 있어요"); return false }
+        if (learnBusy()) svc.cancelLearn()
+        svc.setEdit(GuideView.NONE)
+        svc.setActive(true)
+        return true
+    }
+
     private fun toggleStart() {
         if (svc.active) {
             svc.setActive(false)
             refresh()
             return
         }
-        when {
-            TapService.instance == null -> { svc.say("접근성 서비스를 켜야 탭할 수 있어요"); return }
-        }
-        if (svc.learning) svc.cancelLearn()
-        svc.setEdit(GuideView.NONE)
-        svc.setActive(true)
-        collapse() // 게임을 가리지 않도록 접는다
+        if (start()) collapse() // 게임을 가리지 않도록 줄인다
     }
+
+    /** 처음 설정(감지 영역·공·볼 거르기용 존)이 끝났는지 */
+    private fun ready() = cfg.hasRegion() && (cfg.ballSet || cfg.motion) &&
+        !((cfg.skipBall || cfg.skipLow) && !cfg.hasZone())
 
     /** 지금 해야 할 일 한 줄 (글, 색) */
     private fun nextStep(): Pair<String, Int> = when {
-        svc.learning || svc.editMode() == GuideView.LEARN -> "공을 찾는 중… 공을 날아오게 하세요" to green
+        learnBusy() -> "공을 찾는 중… 공을 날아오게 하세요" to green
         TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
-        !cfg.hasRegion() -> "① '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
-        !cfg.ballSet && !cfg.motion -> "② '공 자동 인식'으로 공을 알려 주세요" to warn
-        (cfg.skipBall || cfg.skipLow) && !cfg.hasZone() -> "볼을 거르려면 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
+        !cfg.hasRegion() -> "① 설정의 '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
+        !cfg.ballSet && !cfg.motion -> "② 설정의 '공 자동 인식'으로 공을 알려 주세요" to warn
+        (cfg.skipBall || cfg.skipLow) && !cfg.hasZone() -> "볼을 거르려면 설정의 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
-        svc.active -> "작동 중 · 동그란 버튼을 누르면 멈춰요" to green
+        svc.active -> "작동 중 · ■ 정지를 누르면 멈춰요" to green
         else -> "준비 완료! ▶ 시작을 누르세요" to green
     }
 
@@ -424,17 +511,23 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         if (panelView == null) { status(); return }
         refreshers.forEach { it() }
         val mode = svc.editMode()
-        hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점\n(지금: 가운데)"
-        learnBtn.text = if (svc.learning || mode == GuideView.LEARN) "인식 취소" else "공 자동 인식"
-        regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓ (다시 그리기)" else "감지 영역"
-        zoneBtn.text = if (mode == GuideView.ZONE) "취소" else if (cfg.hasZone()) "스트라이크 존 ✓ (다시 그리기)" else "스트라이크 존 (흰 네모 그리기)"
-        pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
+        regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓" else "감지 영역"
+        learnBtn.text = if (learnBusy()) "인식 취소" else "공 자동 인식"
         learnBtn.background = round(Color.TRANSPARENT, p(10), if (cfg.ballSet) green else line)
+        hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점 (지금: 가운데)"
+        zoneBtn.text = if (mode == GuideView.ZONE) "취소" else if (cfg.hasZone()) "스트라이크 존 ✓" else "스트라이크 존 (흰 네모 그리기)"
+        pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
         startBtn.text = if (svc.active) "■ 정지" else "▶ 시작"
         startBtn.background = round(if (svc.active) 0xFF3A4A40.toInt() else red, p(12))
         startBtn.setTextColor(Color.WHITE)
         timingTv.text = if (cfg.offset > 0) "+${cfg.offset}" else "${cfg.offset}"
         swatch.background = round(0xFF000000.toInt() or cfg.color, p(13), Color.WHITE)
+        // 처음 설정이 남았으면 '설정' 버튼을 눈에 띄게
+        val todo = !ready()
+        setBtn.text = if (settingsOpen) "설정 ▴" else "설정 ▾"
+        setBtn.background = round(Color.TRANSPARENT, p(10), if (todo) warn else line)
+        setBtn.setTextColor(if (todo) warn else ink)
+        setBox.visibility = if (settingsOpen) View.VISIBLE else View.GONE
         advBox.visibility = if (advancedOpen) View.VISIBLE else View.GONE
         advBtn.text = if (advancedOpen) "고급 설정 ▴" else "고급 설정 ▾"
         learnedTv.text = learnedText()
@@ -448,21 +541,32 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     }
 
     fun status() {
-        bubble?.let { b ->
-            val busy = svc.learning || svc.editMode() == GuideView.LEARN
-            b.text = if (svc.active) "■" else if (busy) "…" else "⚙"
-            b.background = round(if (svc.active) green else bg, p(25), if (svc.active) Color.WHITE else line)
+        mini?.let { b ->
+            // 줄인 버튼: 시작/정지만. 글이 바뀔 때만 다시 칠한다(100ms마다 불린다).
+            val busy = learnBusy()
+            val t = if (busy) "… 인식 중" else if (svc.active) "■ 정지" else "▶ 시작"
+            if (b.text.toString() != t) {
+                b.text = t
+                b.background = when {
+                    busy -> round(bg, miniH / 2, line)
+                    svc.active -> round(green, miniH / 2, Color.WHITE)
+                    else -> round(red, miniH / 2)
+                }
+            }
             return
         }
         if (panelView == null) return
         val st = if (svc.active) "● 작동 중" else "○ 대기"
-        val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
-        val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
         val skipping = (cfg.skipBall || cfg.skipLow) && cfg.hasZone()
         val takes = if (skipping || svc.takes > 0) " · 거른 볼 ${svc.takes}" else ""
-        val call = if (skipping && svc.lastCall.isNotEmpty()) "\n판정: ${svc.lastCall}" else ""
-        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps}$takes · ${svc.fps.toInt()}fps$info$call"
-        if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
+        statusTv.text = "$st · 탭 ${svc.taps}$takes"
+        if (settingsOpen) {
+            val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
+            val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
+            val call = if (skipping && svc.lastCall.isNotEmpty()) "\n판정: ${svc.lastCall}" else ""
+            detailTv.text = "공 ${if (svc.seen) "보임" else "없음"}$mk · ${svc.fps.toInt()}fps$info$call"
+            if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
+        }
         val (msg, color) = nextStep()
         if (hintTv.text.toString() != msg) {
             hintTv.text = msg
