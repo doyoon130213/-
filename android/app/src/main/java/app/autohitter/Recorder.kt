@@ -21,6 +21,7 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
         val target: Marker?,                   // 목표로 삼은 노란 원
         val tap: TapPlan?,                     // 이 프레임에서 예약한 탭
         val info: String,
+        val zone: Zone? = null,                // 스트라이크 존
     )
 
     private val ring = arrayOfNulls<Shot>(cap)
@@ -48,7 +49,7 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
         }
         ring[head] = Shot(
             ts, w, h, sc, rx, ry, buf,
-            e.cands.map { it.ball }, if (e.seen) e.lastBall else null, e.rawMarker, e.target, tap, e.pitchInfo,
+            e.cands.map { it.ball }, if (e.seen) e.lastBall else null, e.rawMarker, e.target, tap, e.pitchInfo, e.zone,
         )
         head = (head + 1) % cap
         if (e.seen || e.rawMarker != null || tap != null) {

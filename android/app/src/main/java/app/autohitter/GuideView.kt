@@ -26,6 +26,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         const val HIT = 2
         const val COLOR = 3
         const val LEARN = 4   // 공 자동 인식 중 (터치는 게임으로 통과)
+        const val ZONE = 5    // 스트라이크 존(흰 네모) 그리기
     }
 
     var mode = NONE
@@ -35,6 +36,11 @@ class GuideView(private val svc: CaptureService) : View(svc) {
     private val regionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 2 * dp; color = 0xFF4DD2FF.toInt()
         pathEffect = DashPathEffect(floatArrayOf(10 * dp, 6 * dp), 0f)
+    }
+    // 스트라이크 존: 화면 캡처에 섞여도 흰 공·노란 원으로 보이지 않는 보라색
+    private val zonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 2 * dp; color = 0xFFC04DFF.toInt()
+        pathEffect = DashPathEffect(floatArrayOf(4 * dp, 4 * dp), 0f)
     }
     private val hitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 1.5f * dp; color = 0xFFFF4D6D.toInt()
@@ -79,7 +85,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
     fun setMode(m: Int, wm: WindowManager) {
         mode = m
         drag = null
-        try { wm.updateViewLayout(this, params(m == REGION || m == HIT || m == COLOR)) } catch (_: Exception) {}
+        try { wm.updateViewLayout(this, params(m == REGION || m == ZONE || m == HIT || m == COLOR)) } catch (_: Exception) {}
         invalidate()
     }
 
@@ -89,13 +95,18 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         getLocationOnScreen(loc)
         c.save()
         c.translate(-loc[0].toFloat(), -loc[1].toFloat()) // 이후로는 화면 좌표로 그린다
-        if (mode == REGION || mode == HIT) c.drawColor(0x55000000)
+        if (mode == REGION || mode == ZONE || mode == HIT) c.drawColor(0x55000000)
         if (cfg.guide || mode != NONE) {
             val d = drag
-            if (d != null) {
+            if (d != null && mode == REGION) {
                 c.drawRect(d, regionPaint)
             } else if (cfg.hasRegion()) {
                 c.drawRect(cfg.regL.toFloat(), cfg.regT.toFloat(), cfg.regR.toFloat(), cfg.regB.toFloat(), regionPaint)
+            }
+            if (d != null && mode == ZONE) {
+                c.drawRect(d, zonePaint)
+            } else if (cfg.hasZone() && (cfg.skipBall || cfg.skipLow || mode == ZONE)) {
+                c.drawRect(cfg.zoneL.toFloat(), cfg.zoneT.toFloat(), cfg.zoneR.toFloat(), cfg.zoneB.toFloat(), zonePaint)
             }
             run {
                 val (x, y) = svc.hitPoint()
@@ -122,6 +133,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         }
         val msg = when (mode) {
             REGION -> "공이 날아오는 부분을 끌어서 그리세요"
+            ZONE -> "스트라이크 존(흰 네모)을 그대로 따라 그리세요"
             HIT -> "공을 칠 곳(탭할 곳)을 누르세요"
             COLOR -> "화면에 보이는 공을 누르세요"
             LEARN -> "공이 한 번 날아오게 해 주세요 (찾는 중…)"
@@ -144,18 +156,23 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         val x = e.rawX
         val y = e.rawY
         when (mode) {
-            REGION -> when (e.actionMasked) {
+            REGION, ZONE -> when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = x; downY = y; drag = RectF(x, y, x, y)
                 }
                 MotionEvent.ACTION_MOVE -> drag = RectF(min(downX, x), min(downY, y), max(downX, x), max(downY, y))
                 MotionEvent.ACTION_UP -> {
                     val r = drag
-                    if (r != null && r.width() > 40 && r.height() > 40) {
+                    if (r != null && mode == REGION && r.width() > 40 && r.height() > 40) {
                         cfg.regL = r.left.toInt(); cfg.regT = r.top.toInt()
                         cfg.regR = r.right.toInt(); cfg.regB = r.bottom.toInt()
                         cfg.save()
                         svc.onRegionChanged()
+                    } else if (r != null && mode == ZONE && r.width() > 20 && r.height() > 20) {
+                        cfg.zoneL = r.left.toInt(); cfg.zoneT = r.top.toInt()
+                        cfg.zoneR = r.right.toInt(); cfg.zoneB = r.bottom.toInt()
+                        cfg.save()
+                        svc.say("스트라이크 존을 정했어요")
                     }
                     svc.setEdit(NONE)
                 }

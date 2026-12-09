@@ -11,6 +11,28 @@ import kotlin.math.min
 /** 탭 예약: at = 탭할 시각(초, nanoTime 기준), x/y = 캡처 프레임 좌표, how = 무엇을 기준으로 잡았는지 */
 data class TapPlan(val at: Double, val x: Float, val y: Float, val how: String)
 
+/** 스트라이크 존(게임 화면의 흰 네모). 캡처 프레임 좌표. */
+data class Zone(val l: Float, val t: Float, val r: Float, val b: Float)
+
+/** 공이 존을 지나는지 판정. 볼이면 어느 쪽으로 빠졌는지. */
+enum class Call(val label: String) {
+    STRIKE("스트라이크"), LOW("낮은 볼"), HIGH("높은 볼"), LEFT("왼쪽 볼"), RIGHT("오른쪽 볼");
+
+    companion object {
+        /**
+         * 도착할 때 공(중심 x, y, 반지름 r)이 존(여유 m만큼 넓힌 네모)에 조금이라도 걸치면 스트라이크.
+         * 여러 쪽으로 빠지면 아래 → 위 → 옆 순서로 이름 붙인다(낮은 볼을 따로 거를 수 있게).
+         */
+        fun judge(x: Double, y: Double, r: Double, z: Zone, m: Double): Call = when {
+            y - r > z.b + m -> LOW
+            y + r < z.t - m -> HIGH
+            x + r < z.l - m -> LEFT
+            x - r > z.r + m -> RIGHT
+            else -> STRIKE
+        }
+    }
+}
+
 /** 엔진 설정 한 묶음. 길이는 모두 캡처 프레임 픽셀. 시간은 초. */
 data class EngineCfg(
     val find: FindParams,
@@ -20,6 +42,10 @@ data class EngineCfg(
     val useMarker: Boolean, val tapMarker: Boolean, val curve: Boolean,
     val offset: Double, val cooldown: Double,
     val unit: Float,          // 화면 짧은 변 길이(프레임 px). 거리 기준값을 이것에 비례해 잡는다.
+    val zone: Zone? = null,   // 스트라이크 존. 없으면 볼 판정을 하지 않는다.
+    val skipBall: Boolean = false,  // 존을 벗어나는 공(볼)은 안 친다
+    val skipLow: Boolean = false,   // 존 아래로 빠지는 공(낮은 볼)은 안 친다
+    val zoneMargin: Float = 0f,     // 존 여유(px). +면 존을 넓게, −면 좁게 본다.
 )
 
 /**
@@ -135,6 +161,9 @@ class Engine {
     var cands: List<Cand> = emptyList(); private set            // 이번 프레임의 공 후보
     var target: Marker? = null; private set                     // 지금 목표로 삼는 노란 원
     var lastTapTrack = ""; private set                          // 마지막으로 탭한 공의 궤적(문제 찾기용)
+    var zone: Zone? = null; private set                         // 지금 쓰는 스트라이크 존(기록용)
+    @Volatile var lastCall: String = ""; private set            // 마지막 공 판정('낮은 볼 · 안 침' 등)
+    @Volatile var takes = 0; private set                        // 볼이라서 안 친 공 수
 
     fun reset() {
         det.reset()
@@ -153,6 +182,7 @@ class Engine {
             if (d > 0 && d < 0.5) frameDt = frameDt * 0.9 + d * 0.1
         }
         lastTs = ts
+        zone = c.zone
 
         if (c.useMarker) watchMarker(px, stride, rx, ry, rw, rh, ts, c) else rawMarker = null
         // 진한 원은 공을 던질 때 사라지고 공은 1초 안에 도착하므로 1.5초까지만, 큰 원은 3초까지 쓴다.
@@ -188,6 +218,28 @@ class Engine {
             return null
         }
         if (now > at + 0.005) pitchInfo += " · ${((now - at) * 1000).toInt()}ms 늦게 알아챔"
+
+        // 볼 판정: 칠 때가 된 지금(도착 직전) 공이 어디로 들어올지 보고, 볼이면 치지 않고 흘려보낸다.
+        val call = callOf(plan, c)
+        if (call != null && ((c.skipBall && call != Call.STRIKE) || (c.skipLow && call == Call.LOW))) {
+            takes++
+            lastCall = "${call.label} · 안 침 (${plan.where})"
+            pitchInfo += " · ${call.label} → 안 침"
+            lastHow = plan.why + "·" + call.label
+            coolUntil = plan.t + 0.3
+            plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
+            ghostTs = -10.0
+            hintTs = -10.0
+            tracks.clear()
+            best = null
+            return null
+        }
+        if (call != null) {
+            lastCall = "${call.label} · 침 (${plan.where})"
+            pitchInfo += " · ${call.label}"
+        } else if (c.zone != null && (c.skipBall || c.skipLow)) {
+            lastCall = "도착 자리를 몰라 그냥 침"
+        }
 
         val tm = target
         val (hx, hy) = if (tm != null && c.tapMarker) tm.x to tm.y else c.hitX to c.hitY
@@ -228,8 +280,22 @@ class Engine {
         }
     }
 
-    /** t = 도착 시각(초), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름) */
-    private class Plan(val t: Double, val why: String, val learn: DoubleArray? = null)
+    /**
+     * t = 도착 시각(초), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름)
+     * arr = 공이 도착할 자리와 그때 반지름(x, y, r), where = 그 자리를 무엇으로 알았는지(볼 판정용)
+     */
+    private class Plan(
+        val t: Double, val why: String, val learn: DoubleArray? = null,
+        val arr: DoubleArray? = null, val where: String = "",
+    )
+
+    /** 볼 판정. 존이 없거나, 볼을 거르지 않거나, 공이 어디로 올지 모르면 null. */
+    private fun callOf(plan: Plan, c: EngineCfg): Call? {
+        val z = c.zone ?: return null
+        if (!c.skipBall && !c.skipLow) return null
+        val a = plan.arr ?: return null
+        return Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
+    }
 
     /**
      * 다가오는 공이 '도착'하는 시각.
@@ -247,7 +313,10 @@ class Engine {
         if (cur.growth() < MIN_PLAN_GROWTH) return null
         // 지금도 계속 커지는 중이어야 한다(커지다 멈춘 것은 공이 아니다).
         if (cur.recentGrowthRatio() < 0.4) return null
-        val p = cur.persp(c.curve) ?: return cur.predictSize(c.targetD.toDouble())?.let { Plan(it, "크기(기본)") }
+        val p = cur.persp(c.curve) ?: return cur.predictSize(c.targetD.toDouble())?.let { t ->
+            val pos = g ?: h
+            Plan(t, "크기(기본)", arr = pos?.let { doubleArrayOf(it.x.toDouble(), it.y.toDouble(), if (it.solid) it.r.toDouble() else c.targetD / 2.0) }, where = "노란 원")
+        }
         // 궤적이 매끄러워야 한다(이리저리 튀는 잡티 거르기)
         if (cur.perspPosErr(p) > max(2.5, 0.25 * cur.last()!!.r)) return null
         val end = p.sEnd(1.0)
@@ -344,7 +413,19 @@ class Engine {
             val rArr = p.r(sPos)
             if (rArr > g.r * 0.6 && rArr < g.r * 2.5) learn = doubleArrayOf(g.x.toDouble(), g.y.toDouble(), rArr, g.r.toDouble())
         }
-        return Plan(p.t0 + s, why, learn)
+        // 공이 들어올 자리(볼 판정용): 노란 원이 있으면 그 자리(변화구도 노란 원으로 꺾여 들어온다),
+        // 없으면 궤적을 이어 본 도착 순간의 자리. 휘는 공 예측이 켜져 있으면 떨어지는 공도 아래로 이어 본다.
+        // 공 크기는 화면에 보이는 진한 노란 원 크기로 본다(노란 원이 흰 네모에 걸치면 스트라이크).
+        val arr: DoubleArray
+        val where: String
+        if (pos != null) {
+            arr = doubleArrayOf(pos.x.toDouble(), pos.y.toDouble(), if (pos.solid) pos.r.toDouble() else rRef)
+            where = "노란 원"
+        } else {
+            arr = doubleArrayOf(p.x(s), p.y(s), max(p.r(s), 1.0))
+            where = "궤적"
+        }
+        return Plan(p.t0 + s, why, learn, arr, where)
     }
 
     /** 화면에서 지점에 도착하는 공(다가오지 않는 게임용) */
@@ -355,7 +436,9 @@ class Engine {
         } else {
             cur.predictHitPersp(c.hitX.toDouble(), c.hitY.toDouble(), c.radius.toDouble(), c.curve)
         } ?: return null
-        return Plan(t, "지점")
+        // 이 방식은 공이 지점(노란 원)에 오는 순간을 잡으므로 도착 자리는 그 지점이다(노란 원이 있을 때만 판정).
+        val arr = mk?.let { doubleArrayOf(it.x.toDouble(), it.y.toDouble(), (if (it.solid) it.r else c.unit * 0.02f).toDouble()) }
+        return Plan(t, "지점", arr = arr, where = "노란 원")
     }
 
     /** 후보를 기존 궤적에 이어 붙이고, 남은 후보로 새 궤적을 만든다. */

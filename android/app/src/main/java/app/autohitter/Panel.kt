@@ -49,6 +49,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private lateinit var hitBtn: TextView
     private lateinit var learnBtn: TextView
     private lateinit var regionBtn: TextView
+    private lateinit var zoneBtn: TextView
     private lateinit var pickBtn: TextView
     private lateinit var timingTv: TextView
     private lateinit var swatch: View
@@ -285,6 +286,13 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         regionBtn = btn("감지 영역", 12f) { edit(GuideView.REGION) }
         col.addView(regionBtn)
 
+        // 볼 거르기: 공이 들어올 자리(노란 원, 없으면 궤적)가 스트라이크 존 밖이면 치지 않는다.
+        col.label("볼 거르기")
+        zoneBtn = btn("스트라이크 존", 12f) { edit(GuideView.ZONE) }
+        col.addView(zoneBtn)
+        col.toggle("볼은 안 치기 (존 밖 전부)", { cfg.skipBall }) { cfg.skipBall = it; refresh() }
+        col.toggle("낮은 볼은 안 치기 (존 아래)", { cfg.skipLow }) { cfg.skipLow = it; refresh() }
+
         // 타이밍: 가장 자주 만지는 값이라 밖에 둔다.
         col.label("타이밍  (늦게 치면 +, 빨리 치면 −)")
         timingTv = text("", 15f, green, true).apply { gravity = Gravity.CENTER }
@@ -345,6 +353,12 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.seek("타격 지점 범위 (지점에 도착)", 5, 800, { "${it}px" }, { cfg.radius }) { cfg.radius = it }
         a.toggle("휘는 공 궤적 예측", { cfg.curve }) { cfg.curve = it }
 
+        a.label("볼 거르기")
+        a.seek("존 여유 (+면 넓게, −면 좁게)", -60, 60, { if (it > 0) "+${it}px" else "${it}px" }, { cfg.zoneMargin }) { cfg.zoneMargin = it }
+        a.addView(btn("스트라이크 존 지우기", 12f) {
+            cfg.zoneL = -1; cfg.zoneT = -1; cfg.zoneR = -1; cfg.zoneB = -1; cfg.save(); refresh()
+        })
+
         a.label("탭")
         a.seek("누르는 시간", 1, 200, { "${it}ms" }, { cfg.hold }) { cfg.hold = it }
         a.seek("탭 후 쉬는 시간", 50, 2000, { "${it}ms" }, { cfg.cooldown }) { cfg.cooldown = it }
@@ -399,6 +413,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
         !cfg.hasRegion() -> "① '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
         !cfg.ballSet && !cfg.motion -> "② '공 자동 인식'으로 공을 알려 주세요" to warn
+        (cfg.skipBall || cfg.skipLow) && !cfg.hasZone() -> "볼을 거르려면 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
         svc.active -> "작동 중 · 동그란 버튼을 누르면 멈춰요" to green
@@ -412,6 +427,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점\n(지금: 가운데)"
         learnBtn.text = if (svc.learning || mode == GuideView.LEARN) "인식 취소" else "공 자동 인식"
         regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓ (다시 그리기)" else "감지 영역"
+        zoneBtn.text = if (mode == GuideView.ZONE) "취소" else if (cfg.hasZone()) "스트라이크 존 ✓ (다시 그리기)" else "스트라이크 존 (흰 네모 그리기)"
         pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
         learnBtn.background = round(Color.TRANSPARENT, p(10), if (cfg.ballSet) green else line)
         startBtn.text = if (svc.active) "■ 정지" else "▶ 시작"
@@ -442,7 +458,10 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val st = if (svc.active) "● 작동 중" else "○ 대기"
         val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
         val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
-        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
+        val skipping = (cfg.skipBall || cfg.skipLow) && cfg.hasZone()
+        val takes = if (skipping || svc.takes > 0) " · 거른 볼 ${svc.takes}" else ""
+        val call = if (skipping && svc.lastCall.isNotEmpty()) "\n판정: ${svc.lastCall}" else ""
+        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps}$takes · ${svc.fps.toInt()}fps$info$call"
         if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
         val (msg, color) = nextStep()
         if (hintTv.text.toString() != msg) {

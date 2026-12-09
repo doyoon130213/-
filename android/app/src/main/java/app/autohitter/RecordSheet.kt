@@ -18,7 +18,7 @@ import java.util.Locale
 
 /**
  * 마지막 공 기록을 한 장짜리 그림(프레임을 시간 순으로 바둑판처럼)으로 만들어 사진첩에 저장한다.
- * 칸마다: 탭 시각 기준 시간(ms), 공으로 본 것(초록 원), 공 후보(회색 원), 노란 원(노랑), 목표(주황 +), 탭(빨간 테두리).
+ * 칸마다: 탭 시각 기준 시간(ms), 공으로 본 것(초록 원), 공 후보(회색 원), 노란 원(노랑), 목표(주황 +), 스트라이크 존(보라 네모), 탭(빨간 테두리).
  */
 object RecordSheet {
     fun render(shots: List<Recorder.Shot>, header: List<String>): Bitmap {
@@ -37,6 +37,7 @@ object RecordSheet {
         val pRaw = stroke(0xFFFFE033.toInt(), 2.5f)
         val pTgt = stroke(0xFFFF9A2E.toInt(), 2.5f)
         val pTap = stroke(0xFFFF3B3B.toInt(), 6f)
+        val pZone = stroke(0xFFC04DFF.toInt(), 2f)
         val small = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 22f }
 
         for ((i, s) in pl.sel.withIndex()) {
@@ -53,6 +54,7 @@ object RecordSheet {
             tile.recycle()
             c.save()
             c.clipRect(x0, y0, x0 + pl.tw, y0 + pl.th)
+            s.zone?.let { z -> c.drawRect(pl.sx(i, s, z.l), pl.sy(i, s, z.t), pl.sx(i, s, z.r), pl.sy(i, s, z.b), pZone) }
             for (b in s.cands) c.drawCircle(pl.sx(i, s, b.x), pl.sy(i, s, b.y), pl.sr(s, b.r) + 3, pCand)
             s.raw?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r), pRaw) }
             s.target?.let {

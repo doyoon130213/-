@@ -39,6 +39,14 @@ class Cfg(ctx: Context) {
     @Volatile var ballSet = sp.getBoolean("ballSet", true)    // 공을 알려 줬는지(기본: 흰 공)
     /** 코스별로 배운 '도착할 때 공 크기' (SizeMap.encode) */
     @Volatile var sizeMap: String = sp.getString("sizeMap", "") ?: ""
+    /** 스트라이크 존(게임 화면의 흰 네모). 화면 좌표, 없으면 -1 */
+    @Volatile var zoneL = sp.getInt("zoneL", -1)
+    @Volatile var zoneT = sp.getInt("zoneT", -1)
+    @Volatile var zoneR = sp.getInt("zoneR", -1)
+    @Volatile var zoneB = sp.getInt("zoneB", -1)
+    @Volatile var skipBall = sp.getBoolean("skipBall", false)  // 볼(존 밖)은 안 치기
+    @Volatile var skipLow = sp.getBoolean("skipLow", false)    // 낮은 볼(존 아래)은 안 치기
+    @Volatile var zoneMargin = sp.getInt("zoneMargin", 0)      // 존 여유(px, +면 넓게)
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -48,6 +56,7 @@ class Cfg(ctx: Context) {
     fun resetTuning() {
         motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 3; maxD = 0; sizeMode = true
         radius = 150; target = 0; curve = true; offset = DEFAULT_OFFSET; cooldown = 800; hold = 20; guide = true
+        zoneMargin = 0
         color = 0xFFFFFF; ballSet = true
         save()
     }
@@ -78,6 +87,7 @@ class Cfg(ctx: Context) {
 
     fun hasRegion() = regL >= 0 && regR > regL && regB > regT
     fun hasHit() = hitX >= 0f && hitY >= 0f
+    fun hasZone() = zoneL >= 0 && zoneR > zoneL && zoneB > zoneT
 
     fun save() {
         sp.edit()
@@ -89,6 +99,8 @@ class Cfg(ctx: Context) {
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
             .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putString("sizeMap", sizeMap)
+            .putInt("zoneL", zoneL).putInt("zoneT", zoneT).putInt("zoneR", zoneR).putInt("zoneB", zoneB)
+            .putBoolean("skipBall", skipBall).putBoolean("skipLow", skipLow).putInt("zoneMargin", zoneMargin)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

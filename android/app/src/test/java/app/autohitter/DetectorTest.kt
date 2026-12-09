@@ -381,12 +381,17 @@ class DetectorTest {
      * 노란 원(유령 공)이 투구 전에 도착 자리에 뜨고, 공을 던지면 사라지는 장면 3개를 엔진에 넣는다.
      * breakX: 변화구처럼 마지막에 옆으로 휘는 양(px). 공은 처음엔 노란 원에서 그만큼 비껴간 곳을 향해 온다.
      */
-    private fun runGhostPitches(offset: Double, fps: Double, breakX: Double = 0.0): GhostRun {
+    private fun runGhostPitches(
+        offset: Double, fps: Double, breakX: Double = 0.0,
+        zone: Zone? = null, skipBall: Boolean = false, skipLow: Boolean = false, useMarker: Boolean = true,
+        dropY: Double = 0.0,
+    ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
             sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
-            useMarker = true, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
+            useMarker = useMarker, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
+            zone = zone, skipBall = skipBall, skipLow = skipLow,
         )
         val eng = Engine()
         val rec = Recorder()
@@ -412,7 +417,7 @@ class DetectorTest {
                     val x0 = 150.0; val y0 = 120.0
                     val f = (7.0 / z - 1) / 6.0
                     val bx = x0 + (ax - breakX - x0) * f + breakX * f * s * s * s
-                    val by = y0 + (ay - y0) * f
+                    val by = y0 + (ay - dropY - y0) * f + dropY * f * s * s * s
                     disk(bx, by, ar / z, 0xFFFAFAFA.toInt())
                 }
             }
@@ -476,6 +481,77 @@ class DetectorTest {
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.04)
             }
+        }
+    }
+
+    @Test
+    fun judgesBallAgainstZone() {
+        val z = Zone(100f, 100f, 200f, 200f)
+        assertEquals(Call.STRIKE, Call.judge(150.0, 150.0, 10.0, z, 0.0))
+        assertEquals(Call.STRIKE, Call.judge(150.0, 205.0, 10.0, z, 0.0))  // 아래 끝에 걸침
+        assertEquals(Call.LOW, Call.judge(150.0, 215.0, 10.0, z, 0.0))
+        assertEquals(Call.STRIKE, Call.judge(150.0, 215.0, 10.0, z, 6.0))  // 여유를 주면 스트라이크
+        assertEquals(Call.HIGH, Call.judge(150.0, 80.0, 10.0, z, 0.0))
+        assertEquals(Call.LEFT, Call.judge(85.0, 150.0, 10.0, z, 0.0))
+        assertEquals(Call.RIGHT, Call.judge(215.0, 150.0, 10.0, z, 0.0))
+        assertEquals(Call.LOW, Call.judge(80.0, 230.0, 10.0, z, 0.0))     // 왼쪽 아래: 낮은 볼로 본다
+    }
+
+    /**
+     * 낮은 볼 거르기: 노란 원이 존 아래에 뜬 공(2번째, (200, 300))은 치지 않는다.
+     * 존 옆으로 빠진 공은 '낮은 볼만'일 때는 친다.
+     */
+    @Test
+    fun skipsLowBall() {
+        for (fps in listOf(30.0, 60.0)) {
+            // 1번째 (110, 260) 스트라이크, 2번째 (200, 300) 낮은 볼, 3번째 (150, 230) 스트라이크
+            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true)
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(0 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
+            assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
+            assertEquals(1, r.eng.takes)
+            // 옆으로 빠진 공(1번째, 존 왼쪽)은 낮은 볼이 아니라서 친다
+            val side = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipLow = true)
+            assertEquals("fps=$fps", 3, side.taps.size)
+            assertEquals(0, side.eng.takes)
+        }
+    }
+
+    /** 볼 거르기: 존 왼쪽으로 빠진 공(1번째)을 치지 않는다. 존을 안 그렸으면 다 친다. */
+    @Test
+    fun skipsBallOutsideZone() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipBall = true)
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(1 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
+            assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
+            assertEquals(1, r.eng.takes)
+            assertTrue(r.eng.lastCall, r.eng.lastCall.isNotEmpty())
+            val noZone = runGhostPitches(0.15, fps, skipBall = true)
+            assertEquals(3, noZone.taps.size)
+        }
+    }
+
+    /**
+     * 떨어지는 변화구(포크): 처음엔 존 안쪽(아래로 60px 덜 내려간 곳)을 향해 오다가 마지막에 존 아래로 떨어진다.
+     * 노란 원이 진짜 도착 자리를 알려 주므로, 궤적은 존 안을 향해도 낮은 볼로 보고 치지 않는다.
+     */
+    @Test
+    fun skipsDroppingBallByMarker() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true, dropY = 60.0)
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(1, r.eng.takes)
+        }
+    }
+
+    /** 노란 원이 없는 게임: 궤적을 이어 본 도착 자리로 낮은 볼을 가린다. */
+    @Test
+    fun skipsLowBallWithoutMarker() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true, useMarker = false)
+            assertEquals("fps=$fps taps=${r.taps.map { it.how }}", 2, r.taps.size)
+            assertEquals(1, r.eng.takes)
         }
     }
 
