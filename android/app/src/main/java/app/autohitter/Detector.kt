@@ -1,0 +1,246 @@
+package app.autohitter
+
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+
+/** 공 하나의 위치(중심)와 반지름. */
+data class Ball(val x: Float, val y: Float, val r: Float)
+
+/** 인식 설정. 크기 값은 모두 캡처 프레임 픽셀 기준이다. */
+data class DetectParams(
+    val motion: Boolean,
+    val color: Int,          // 0xRRGGBB
+    val tol: Int,            // 색 허용 범위 (채널별 최대 차이)
+    val motionThresh: Int,   // 움직임 기준 밝기 차이
+    val minD: Float,         // 공 최소 지름
+    val maxD: Float,         // 공 최대 지름
+)
+
+/**
+ * 프레임에서 공을 찾는다.
+ * 픽셀 배열은 RGBA_8888 버퍼를 little-endian Int로 읽은 값(0xAABBGGRR)이다.
+ */
+class Detector {
+    private var bg = FloatArray(0)
+    private var bgKey = -1L
+    private var mask = ByteArray(0)
+    private var queue = IntArray(0)
+
+    fun reset() {
+        bgKey = -1L
+    }
+
+    fun detect(
+        px: IntArray, stride: Int,
+        rx: Int, ry: Int, rw: Int, rh: Int,
+        p: DetectParams, hint: Ball?,
+    ): Ball? {
+        if (rw <= 0 || rh <= 0) return null
+        val n = rw * rh
+        if (mask.size < n) {
+            mask = ByteArray(n)
+            queue = IntArray(n)
+        }
+        if (p.motion) {
+            if (!motionMask(px, stride, rx, ry, rw, rh, p.motionThresh)) return null
+        } else {
+            colorMask(px, stride, rx, ry, rw, rh, p.color, p.tol)
+        }
+        return blobs(rx, ry, rw, rh, p, hint)
+    }
+
+    private fun colorMask(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, color: Int, tol: Int) {
+        val tr = (color shr 16) and 255
+        val tg = (color shr 8) and 255
+        val tb = color and 255
+        var m = 0
+        for (y in 0 until rh) {
+            var i = (ry + y) * stride + rx
+            for (x in 0 until rw) {
+                val v = px[i++]
+                val ok = abs((v and 255) - tr) <= tol &&
+                    abs(((v shr 8) and 255) - tg) <= tol &&
+                    abs(((v shr 16) and 255) - tb) <= tol
+                mask[m++] = if (ok) 1 else 0
+            }
+        }
+    }
+
+    /** 배경(이동 평균)과 다른 곳을 움직임으로 본다. 첫 프레임은 배경만 만들고 false. */
+    private fun motionMask(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, thresh: Int): Boolean {
+        val n = rw * rh
+        val key = (rx.toLong() shl 48) or (ry.toLong() shl 32) or (rw.toLong() shl 16) or rh.toLong()
+        val init = key != bgKey || bg.size < n
+        if (bg.size < n) bg = FloatArray(n)
+        var m = 0
+        for (y in 0 until rh) {
+            var i = (ry + y) * stride + rx
+            for (x in 0 until rw) {
+                val v = px[i++]
+                val g = ((v and 255) * 77 + ((v shr 8) and 255) * 150 + ((v shr 16) and 255) * 29) shr 8
+                if (init) {
+                    bg[m] = g.toFloat()
+                    mask[m] = 0
+                } else {
+                    val b = bg[m]
+                    mask[m] = if (abs(g - b) > thresh) 1 else 0
+                    bg[m] = b + (g - b) * 0.1f
+                }
+                m++
+            }
+        }
+        bgKey = key
+        return !init
+    }
+
+    /** 덩어리를 찾아 크기·모양이 공 같은 것 중 하나를 고른다. */
+    private fun blobs(rx: Int, ry: Int, rw: Int, rh: Int, p: DetectParams, hint: Ball?): Ball? {
+        var best: Ball? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        val n = rw * rh
+        for (s in 0 until n) {
+            if (mask[s].toInt() != 1) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = s
+            mask[s] = 2
+            var minX = Int.MAX_VALUE; var maxX = -1; var minY = Int.MAX_VALUE; var maxY = -1
+            var count = 0; var sx = 0L; var sy = 0L
+            while (head < tail) {
+                val c = queue[head++]
+                val cx = c % rw
+                val cy = c / rw
+                count++; sx += cx; sy += cy
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                if (cx > 0 && mask[c - 1].toInt() == 1) { mask[c - 1] = 2; queue[tail++] = c - 1 }
+                if (cx < rw - 1 && mask[c + 1].toInt() == 1) { mask[c + 1] = 2; queue[tail++] = c + 1 }
+                if (cy > 0 && mask[c - rw].toInt() == 1) { mask[c - rw] = 2; queue[tail++] = c - rw }
+                if (cy < rh - 1 && mask[c + rw].toInt() == 1) { mask[c + rw] = 2; queue[tail++] = c + rw }
+            }
+            val bw = maxX - minX + 1
+            val bh = maxY - minY + 1
+            val d = max(bw, bh)
+            if (d < p.minD || d > p.maxD) continue
+            val ar = bw.toFloat() / bh
+            if (ar < 0.4f || ar > 2.5f) continue
+            if (count.toFloat() / (bw * bh) < 0.35f) continue
+            val b = Ball(rx + sx.toFloat() / count, ry + sy.toFloat() / count, (bw + bh) / 4f)
+            val score = if (hint != null) -hypot(b.x - hint.x, b.y - hint.y).toDouble() else count.toDouble()
+            if (score > bestScore) {
+                bestScore = score
+                best = b
+            }
+        }
+        return best
+    }
+}
+
+/** 최근 위치들로 공의 궤적을 맞추고, 타격 지점에 언제 오는지 예측한다. 시간 단위는 초. */
+class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
+    private val ts = ArrayDeque<Double>()
+    private val xs = ArrayDeque<Double>()
+    private val ys = ArrayDeque<Double>()
+    private val rs = ArrayDeque<Double>()
+
+    val size get() = ts.size
+
+    fun reset() {
+        ts.clear(); xs.clear(); ys.clear(); rs.clear()
+    }
+
+    fun last(): Ball? =
+        if (ts.isEmpty()) null else Ball(xs.last().toFloat(), ys.last().toFloat(), rs.last().toFloat())
+
+    fun add(t: Double, b: Ball?) {
+        if (ts.isNotEmpty() && t - ts.last() > maxGap) reset()
+        if (b == null) return
+        if (ts.size >= 3) {
+            // 예측에서 너무 벗어나면 다른 물체로 보고 새로 시작한다.
+            val cx = fit(xs, 1)
+            val cy = fit(ys, 1)
+            val dt = t - ts.last()
+            val err = hypot(ev(cx, dt) - b.x, ev(cy, dt) - b.y)
+            val step = hypot(xs.last() - xs[xs.size - 2], ys.last() - ys[ys.size - 2])
+            if (err > max(5.0 * b.r, 2 * step + 20)) reset()
+        }
+        ts.addLast(t); xs.addLast(b.x.toDouble()); ys.addLast(b.y.toDouble()); rs.addLast(b.r.toDouble())
+        if (ts.size > keep) {
+            ts.removeFirst(); xs.removeFirst(); ys.removeFirst(); rs.removeFirst()
+        }
+    }
+
+    /**
+     * 공이 (hx, hy)에 가장 가까워지는 시각. radius 밖으로 지나가거나 horizon 안에 오지 않으면 null.
+     * 이미 지나갔다면 과거 시각이 나올 수 있다(호출하는 쪽에서 버린다).
+     */
+    fun predictHit(hx: Double, hy: Double, radius: Double, curve: Boolean, horizon: Double = 1.0): Double? {
+        if (ts.size < 3) return null
+        val lx = fit(xs, 1)
+        val ly = fit(ys, 1)
+        if (hypot(lx[1], ly[1]) < 30.0) return null // 거의 멈춰 있는 물체
+        val deg = if (curve && ts.size >= 5) 2 else 1
+        val cx = if (deg == 1) lx else fit(xs, deg)
+        val cy = if (deg == 1) ly else fit(ys, deg)
+        var bestD = Double.MAX_VALUE
+        var bestS = 0.0
+        var s = -0.2
+        while (s <= horizon) {
+            val d = hypot(ev(cx, s) - hx, ev(cy, s) - hy)
+            if (d < bestD) { bestD = d; bestS = s }
+            s += 0.001
+        }
+        if (bestD > radius) return null
+        if (bestS > horizon - 0.002) return null
+        return ts.last() + bestS
+    }
+
+    /** 공 지름이 targetD에 도달하는 시각(다가오는 공). */
+    fun predictSize(targetD: Double, horizon: Double = 1.0): Double? {
+        if (ts.size < 3) return null
+        val c = fit(rs, 1)
+        val rNow = c[0]
+        if (2 * rNow >= targetD) return ts.last()
+        if (c[1] <= 0) return null
+        val dt = (targetD / 2 - rNow) / c[1]
+        if (dt > horizon) return null
+        return ts.last() + dt
+    }
+
+    private fun ev(c: DoubleArray, t: Double): Double {
+        var v = 0.0
+        var p = 1.0
+        for (k in c.indices) { v += c[k] * p; p *= t }
+        return v
+    }
+
+    /** 마지막 시각을 0으로 둔 다항식 최소제곱 맞춤. 계수는 낮은 차수부터. */
+    private fun fit(v: ArrayDeque<Double>, deg: Int): DoubleArray {
+        val m = deg + 1
+        val a = Array(m) { DoubleArray(m + 1) }
+        val t0 = ts.last()
+        for (i in ts.indices) {
+            val t = ts[i] - t0
+            val pw = DoubleArray(2 * m)
+            pw[0] = 1.0
+            for (k in 1 until 2 * m) pw[k] = pw[k - 1] * t
+            for (r in 0 until m) {
+                for (c in 0 until m) a[r][c] += pw[r + c]
+                a[r][m] += v[i] * pw[r]
+            }
+        }
+        for (col in 0 until m) {
+            var piv = col
+            for (r in col + 1 until m) if (abs(a[r][col]) > abs(a[piv][col])) piv = r
+            val tmp = a[col]; a[col] = a[piv]; a[piv] = tmp
+            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1).copyOf(m) else doubleArrayOf(v.last(), 0.0)
+            for (r in 0 until m) {
+                if (r == col) continue
+                val f = a[r][col] / a[col][col]
+                for (c in col..m) a[r][c] -= f * a[col][c]
+            }
+        }
+        return DoubleArray(m) { a[it][m] / a[it][it] }
+    }
+}
