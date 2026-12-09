@@ -54,6 +54,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private lateinit var swatch: View
     private lateinit var advBox: LinearLayout
     private lateinit var advBtn: TextView
+    private lateinit var learnedTv: TextView
 
     /** 설정 창 열기 */
     fun show() {
@@ -292,6 +293,8 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             timingTv,
             btn("+1", 13f) { nudge(1) }, btn("+10", 13f) { nudge(10) },
         ))
+        col.gap(6)
+        col.addView(btn("📷 마지막 공 기록 저장", 12f) { svc.saveRecord() })
 
         col.gap(8)
         advBtn = btn("고급 설정 ▾", 12f) {
@@ -330,6 +333,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.label("노란 원 (공이 들어올 자리 표시)")
         a.toggle("노란 원에 공이 올 때 탭", { cfg.useMarker }) { cfg.useMarker = it }
         a.toggle("노란 원 자리를 탭", { cfg.tapMarker }) { cfg.tapMarker = it }
+        learnedTv = text("", 12f, mut)
+        a.addView(learnedTv)
+        a.addView(btn("배운 도착 크기 지우기", 12f) { svc.clearLearned(); refresh() })
 
         a.label("언제 탭할까")
         a.seg(listOf("공이 커지면", "지점에 도착"), { if (cfg.sizeMode) 0 else 1 }) { cfg.sizeMode = it == 0 }
@@ -415,7 +421,14 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         swatch.background = round(0xFF000000.toInt() or cfg.color, p(13), Color.WHITE)
         advBox.visibility = if (advancedOpen) View.VISIBLE else View.GONE
         advBtn.text = if (advancedOpen) "고급 설정 ▴" else "고급 설정 ▾"
+        learnedTv.text = learnedText()
         status()
+    }
+
+    private fun learnedText(): String {
+        val n = svc.learnedCount
+        return if (n == 0) "배운 도착 크기: 아직 없음 (노란 원이 뜨는 공을 치면 배워요)"
+        else "배운 도착 크기: 공 ${n}개 (코스마다 따로 기억)"
     }
 
     fun status() {
@@ -430,6 +443,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
         val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
         statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
+        if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
         val (msg, color) = nextStep()
         if (hintTv.text.toString() != msg) {
             hintTv.text = msg

@@ -40,6 +40,9 @@ data class FindParams(
     }
 }
 
+/** 노란 원. solid = 진한 원(공이 도착할 자리에 공 크기로 그린 유령 공), 아니면 자리만 알려 주는 큰 원 */
+data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean)
+
 /** 공 후보: 위치·크기(짧은 지름 기준), 픽셀 수, 확실한 부분 비율, 길쭉함, 공다움 점수 */
 data class Cand(val ball: Ball, val count: Int, val seedFrac: Float, val elong: Float, val score: Float)
 
@@ -148,6 +151,83 @@ class Detector {
     }
 
     /**
+     * 노란 원(공이 들어올 자리)을 찾는다.
+     *  - 진한 노란 원(solid): 공이 도착할 자리에 '공 크기 그대로' 그려진 유령 공. 반지름은 진한 부분 넓이로 잰다.
+     *  - 반투명한 큰 원(가운데 '4FB' 같은 구종 글자): 자리만 알려 준다.
+     * 진한 원이 있으면 그것을, 없으면 가장 큰 원을 돌려준다.
+     */
+    fun findMarkers(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float): Marker? {
+        val n = rw * rh
+        if (mask.size < n) { mask = ByteArray(n); queue = IntArray(n) }
+        var m = 0
+        var any = false
+        for (y in 0 until rh) {
+            var i = (ry + y) * stride + rx
+            for (x in 0 until rw) {
+                val v = px[i++]
+                val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
+                val ok = r > 140 && g > 110 && r - b > 80 && g - b > 60 && abs(r - g) < 70
+                // 2 = 진한 노랑(유령 공의 몸통), 1 = 노란 느낌(반투명 원, 테두리 번짐)
+                val core = ok && r > 200 && g > 160 && b < 100
+                mask[m++] = if (core) 2 else if (ok) 1 else 0
+                if (ok) any = true
+            }
+        }
+        if (!any) return null
+        var bestSolid: Marker? = null
+        var bestAny: Marker? = null
+        var bestSolidN = 0
+        var bestAnyN = 0
+        for (s in 0 until n) {
+            if (mask[s].toInt() == 0 || mask[s].toInt() == 3) continue
+            var head = 0; var tail = 0
+            queue[tail++] = s
+            var cores = if (mask[s].toInt() == 2) 1 else 0
+            mask[s] = 3
+            var minX = Int.MAX_VALUE; var maxX = -1; var minY = Int.MAX_VALUE; var maxY = -1
+            var cnt = 0; var sx = 0L; var sy = 0L
+            while (head < tail) {
+                val c = queue[head++]
+                val cx = c % rw; val cy = c / rw
+                cnt++; sx += cx; sy += cy
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                for (k in 0 until 4) {
+                    val nx = cx + if (k == 0) -1 else if (k == 1) 1 else 0
+                    val ny = cy + if (k == 2) -1 else if (k == 3) 1 else 0
+                    if (nx < 0 || ny < 0 || nx >= rw || ny >= rh) continue
+                    val j = ny * rw + nx
+                    val mv = mask[j].toInt()
+                    if (mv == 1 || mv == 2) {
+                        if (mv == 2) cores++
+                        mask[j] = 3
+                        queue[tail++] = j
+                    }
+                }
+            }
+            val bw = maxX - minX + 1; val bh = maxY - minY + 1
+            val d = max(bw, bh)
+            if (d < minD || d > maxD) continue
+            val ar = bw.toFloat() / bh
+            if (ar < 0.6f || ar > 1.67f) continue
+            if (cnt < bw * bh * 0.3f) continue
+            val cx = rx + sx.toFloat() / cnt
+            val cy = ry + sy.toFloat() / cnt
+            val solid = cores >= cnt * 0.5f && cores >= bw * bh * 0.45f
+            if (solid) {
+                if (cores > bestSolidN) {
+                    bestSolidN = cores
+                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true)
+                }
+            } else if (cnt > bestAnyN) {
+                bestAnyN = cnt
+                bestAny = Marker(cx, cy, (bw + bh) / 4f, false)
+            }
+        }
+        return bestSolid ?: bestAny
+    }
+
+    /**
      * 노란 원(공이 들어올 자리를 알려 주는 표시)을 찾는다. 반투명해도 되도록 '노란 느낌'으로 판단한다.
      * 가장 큰 동그란 노란 덩어리의 중심과 반지름.
      */
@@ -202,10 +282,12 @@ class Detector {
                     val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
                     when (p.mode) {
                         FindParams.WHITE -> {
+                            // 흰 공(실버·플래티넘처럼 살짝 색이 도는 공 포함)과 금색 공.
+                            // 노란 원(공 올 자리)은 움직이지 않아서 '다가오는 공' 검사에서 걸러진다.
                             val lo = minOf(r, g, b); val hi = maxOf(r, g, b)
-                            val yellow = r - b > 70 && g - b > 50
-                            if (lo >= 190 && hi - lo <= 50) out = 2
-                            else if (hi >= 140 && !yellow) out = 1
+                            val gold = r >= 200 && g >= 150 && r - b >= 80
+                            if ((lo >= 175 && hi - lo <= 80) || gold) out = 2
+                            else if (hi >= 140) out = 1
                         }
                         FindParams.COLOR -> {
                             val dr = abs(r - tr); val dg = abs(g - tg); val db = abs(b - tb)
@@ -529,6 +611,26 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         return t0 + bestS
     }
 
+    /**
+     * 원근 궤적 맞춤 결과. 1/r, x/r, y/r 가 시간에 대해 직선(휘는 공은 x/r, y/r 2차)이라고 보고 맞춘다.
+     * 시간은 마지막 관측 시각(t0)부터 잰 초(s).
+     */
+    fun persp(curve: Boolean): Persp? {
+        if (ts.size < 4) return null
+        val wf = fit(ArrayDeque(rs.map { 1.0 / max(it, 0.5) }), 1, rs.map { it * it * it * it })
+        val t0 = ts.last()
+        val us = ArrayDeque<Double>()
+        val vs = ArrayDeque<Double>()
+        for (i in ts.indices) {
+            val w = ev(wf, ts[i] - t0)
+            if (w <= 0) return null
+            us.addLast(xs[i] * w)
+            vs.addLast(ys[i] * w)
+        }
+        val deg = if (curve && ts.size >= 6) 2 else 1
+        return Persp(t0, wf, fit(us, deg), fit(vs, deg))
+    }
+
     /** 마지막으로 본 시각 */
     fun lastT(): Double = if (ts.isEmpty()) -1.0 else ts.last()
 
@@ -638,4 +740,55 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         }
         return DoubleArray(m) { a[it][m] / a[it][it] }
     }
+}
+
+/** 원근 궤적: 시각 s(마지막 관측부터 초)에서의 공 위치·반지름 */
+class Persp(val t0: Double, private val w: DoubleArray, private val u: DoubleArray, private val v: DoubleArray) {
+    private fun ev(c: DoubleArray, t: Double): Double {
+        var r = 0.0
+        var p = 1.0
+        for (k in c.indices) { r += c[k] * p; p *= t }
+        return r
+    }
+    fun wAt(s: Double) = ev(w, s)
+    fun r(s: Double) = 1.0 / wAt(s)
+    fun x(s: Double) = ev(u, s) / wAt(s)
+    fun y(s: Double) = ev(v, s) / wAt(s)
+
+    /** 공이 화면 앞(카메라)까지 오는 시각. 그 뒤는 의미가 없다. */
+    fun sEnd(horizon: Double): Double {
+        if (w[1] >= 0) return horizon
+        val s = -w[0] / w[1]
+        return if (s < horizon) s - 0.002 else horizon
+    }
+
+    /** 반지름이 rr이 되는 시각. 커지지 않는 중이면 null. */
+    fun sAtRadius(rr: Double): Double? {
+        if (w[1] >= 0 || rr <= 0) return null
+        return (1.0 / rr - w[0]) / w[1]
+    }
+
+    /** (hx, hy)에 가장 가까워지는 시각과 그때 거리 */
+    fun closest(hx: Double, hy: Double, lo: Double, hi: Double): Pair<Double, Double> {
+        var bestD = Double.MAX_VALUE
+        var bestS = lo
+        var s = lo
+        while (s <= hi) {
+            val wv = wAt(s)
+            if (wv <= 1e-9) break
+            val d = hypot(ev(u, s) / wv - hx, ev(v, s) / wv - hy)
+            if (d < bestD) { bestD = d; bestS = s }
+            s += 0.001
+        }
+        return bestS to bestD
+    }
+
+    /** 화면에서 움직이는 빠르기(px/s) */
+    fun speed(s: Double): Double {
+        val h = 0.002
+        return hypot(x(s + h) - x(s - h), y(s + h) - y(s - h)) / (2 * h)
+    }
+
+    /** 커지는 빠르기(1초에 ln r 이 얼마나 느는지) */
+    fun growth(s: Double): Double = -w[1] / wAt(s)
 }

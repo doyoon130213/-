@@ -1,18 +1,21 @@
 package app.autohitter
 
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.min
 
-/** 탭 예약: at = 탭할 시각(초, nanoTime 기준), x/y = 캡처 프레임 좌표 */
-data class TapPlan(val at: Double, val x: Float, val y: Float)
+/** 탭 예약: at = 탭할 시각(초, nanoTime 기준), x/y = 캡처 프레임 좌표, how = 무엇을 기준으로 잡았는지 */
+data class TapPlan(val at: Double, val x: Float, val y: Float, val how: String)
 
 /** 엔진 설정 한 묶음. 길이는 모두 캡처 프레임 픽셀. 시간은 초. */
 data class EngineCfg(
     val find: FindParams,
-    val sizeMode: Boolean,    // 공이 targetD만큼 커지는 순간 = 도착(다가오는 공)
-    val targetD: Float,
+    val sizeMode: Boolean,    // 다가오는 공(크기·노란 원 기준). false면 화면에서 지점에 도착할 때.
+    val targetD: Float,       // 노란 원도 못 보고 배운 것도 없을 때 쓰는 '도착할 때 공 지름'
     val hitX: Float, val hitY: Float, val radius: Float,
     val useMarker: Boolean, val tapMarker: Boolean, val curve: Boolean,
     val offset: Double, val cooldown: Double,
@@ -20,28 +23,118 @@ data class EngineCfg(
 )
 
 /**
+ * 코스(위치)별 '도착할 때 공 크기' 기록.
+ * 공이 노란 원 자리를 지나는 순간의 공 크기를 재서 그 자리와 함께 적어 두고(노란 원 크기도 같이),
+ * 노란 원 자리를 지나는 순간을 잘 못 잡는 공은 근처 기록으로 도착 크기를 짐작한다.
+ * 위치·크기는 화면 짧은 변에 대한 비율이라 해상도가 바뀌어도 그대로 쓴다.
+ */
+class SizeMap(private val maxN: Int = 40) {
+    private val xs = ArrayList<Double>()
+    private val ys = ArrayList<Double>()
+    private val rs = ArrayList<Double>()   // 도착할 때 공 반지름
+    private val gs = ArrayList<Double>()   // 그때 노란 원 반지름(없으면 0)
+    @Volatile var dirty = false
+    val size @Synchronized get() = rs.size
+
+    @Synchronized fun clear() { xs.clear(); ys.clear(); rs.clear(); gs.clear(); dirty = true }
+
+    @Synchronized fun add(x: Double, y: Double, r: Double, g: Double) {
+        xs.add(x); ys.add(y); rs.add(r); gs.add(g)
+        while (rs.size > maxN) { xs.removeAt(0); ys.removeAt(0); rs.removeAt(0); gs.removeAt(0) }
+        dirty = true
+    }
+
+    /** (x, y) 근처 기록의 가중 평균(가까운 기록이 없으면 전체 평균 쪽으로). 기록이 없으면 null. */
+    @Synchronized fun at(x: Double, y: Double): Double? {
+        if (rs.isEmpty()) return null
+        val mean = rs.average()
+        var sw = 0.3
+        var sr = 0.3 * mean
+        for (i in rs.indices) {
+            val d2 = (x - xs[i]) * (x - xs[i]) + (y - ys[i]) * (y - ys[i])
+            val wt = exp(-d2 / (2 * BW * BW))
+            sw += wt
+            sr += wt * rs[i]
+        }
+        return sr / sw
+    }
+
+    /** (x, y) 근처에 기록이 얼마나 있는지(0이면 없음) */
+    @Synchronized fun near(x: Double, y: Double): Double {
+        var sw = 0.0
+        for (i in rs.indices) {
+            val d2 = (x - xs[i]) * (x - xs[i]) + (y - ys[i]) * (y - ys[i])
+            sw += exp(-d2 / (2 * BW * BW))
+        }
+        return sw
+    }
+
+    /** 도착할 때 공 크기 ÷ 노란 원 크기(가운데값). 기록이 없으면 null. */
+    @Synchronized fun ratio(): Double? {
+        val q = rs.indices.filter { gs[it] > 0 }.map { rs[it] / gs[it] }.sorted()
+        if (q.isEmpty()) return null
+        return if (q.size % 2 == 1) q[q.size / 2] else (q[q.size / 2 - 1] + q[q.size / 2]) / 2
+    }
+
+    @Synchronized fun encode(): String = rs.indices.joinToString(";") {
+        String.format(Locale.US, "%.4f,%.4f,%.5f,%.5f", xs[it], ys[it], rs[it], gs[it])
+    }
+
+    @Synchronized fun decode(s: String) {
+        xs.clear(); ys.clear(); rs.clear(); gs.clear()
+        for (p in s.split(';')) {
+            val f = p.split(',')
+            if (f.size != 4) continue
+            val x = f[0].toDoubleOrNull() ?: continue
+            val y = f[1].toDoubleOrNull() ?: continue
+            val r = f[2].toDoubleOrNull() ?: continue
+            val g = f[3].toDoubleOrNull() ?: continue
+            if (r <= 0 || r > 0.3) continue
+            xs.add(x); ys.add(y); rs.add(r); gs.add(g)
+        }
+        while (rs.size > maxN) { xs.removeAt(0); ys.removeAt(0); rs.removeAt(0); gs.removeAt(0) }
+        dirty = false
+    }
+
+    companion object { const val BW = 0.06 }
+}
+
+/**
  * 캡처한 프레임을 받아 공을 따라가고, 칠 때가 되면 탭 예약을 돌려준다.
  * 안드로이드와 상관없는 순수 계산이라 컴퓨터에서 실제 게임 화면으로 시험할 수 있다.
  *
- * 움직이는 하얀 덩어리(공 후보)를 여러 개 동시에 따라간다. 투수 유니폼처럼 하얀 것이 같이 움직여도
- * '곧게 다가오며 일정하게 커지는' 것만 공으로 인정한다.
+ * 공 찾기: 움직이는 하얀 덩어리(공 후보)를 여러 개 동시에 따라가다가 '곧게 다가오며 커지는' 것만 공으로 인정한다.
+ * 칠 때: 게임이 투구 전에 보여 주는 노란 원(공이 도착할 자리에 공 크기로 그린 유령 공)을 목표로,
+ *   공이 그 자리에 오는 순간(위치)과 그 크기가 되는 순간(크기)을 원근 궤적으로 미리 계산해 합친다.
+ *   코스마다 도착 크기가 다르므로 크기를 하나로 정해 두지 않는다.
  */
 class Engine {
     val det = Detector()
+    val sizes = SizeMap()
     private val tracks = ArrayList<Tracker>()
-    private var marker: Ball? = null
-    private var markerTs = -10.0
+    private var best: Tracker? = null
     var frameDt = 1 / 30.0; private set
     private var lastTs = 0.0
     private var coolUntil = 0.0
 
-    // 화면 표시용 상태
+    // 노란 원: 0.2초 넘게 같은 자리·같은 크기로 있어야 인정한다(날아오는 금색 공을 노란 원으로 착각하지 않게).
+    private var mkCand: Marker? = null      // 지켜보기 시작한 원(처음 모습)
+    private var mkCandTs = 0.0
+    private var ghost: Marker? = null       // 진한 원 = 유령 공(자리 + 크기)
+    private var ghostTs = -10.0
+    private var hint: Marker? = null        // 큰 원 = 자리만
+    private var hintTs = -10.0
+
+    // 화면 표시·기록용 상태
     @Volatile var seen = false; private set
     @Volatile var lastBall: Ball? = null; private set          // 프레임 좌표
     @Volatile var markerSeen = false; private set
-    @Volatile var pitchInfo: String = ""; private set           // 마지막 공을 얼마나 봤는지
-    private var best: Tracker? = null
-    var lastTapTrack = ""; private set   // 마지막으로 탭한 공의 궤적(문제 찾기용)
+    @Volatile var pitchInfo: String = ""; private set
+    @Volatile var lastHow: String = ""; private set
+    var rawMarker: Marker? = null; private set                  // 이번 프레임에 찾은 노란 원
+    var cands: List<Cand> = emptyList(); private set            // 이번 프레임의 공 후보
+    var target: Marker? = null; private set                     // 지금 목표로 삼는 노란 원
+    var lastTapTrack = ""; private set                          // 마지막으로 탭한 공의 궤적(문제 찾기용)
 
     fun reset() {
         det.reset()
@@ -49,7 +142,9 @@ class Engine {
         best = null
         lastTs = 0.0
         coolUntil = 0.0
-        markerTs = -10.0
+        ghostTs = -10.0
+        hintTs = -10.0
+        mkCand = null
     }
 
     fun frame(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, now: Double, c: EngineCfg, active: Boolean): TapPlan? {
@@ -59,43 +154,162 @@ class Engine {
         }
         lastTs = ts
 
-        // 노란 원: 공이 들어올 자리. 보이면 위치를 기억해 둔다(공이 날아오는 동안 사라져도 쓴다).
-        if (c.useMarker) {
-            val mk = det.findMarker(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat())
-            if (mk != null) { marker = mk; markerTs = ts }
-        }
-        val mk = if (c.useMarker && ts - markerTs < 4.0) marker else null
-        markerSeen = mk != null
+        if (c.useMarker) watchMarker(px, stride, rx, ry, rw, rh, ts, c) else rawMarker = null
+        // 진한 원은 공을 던질 때 사라지고 공은 1초 안에 도착하므로 1.5초까지만, 큰 원은 3초까지 쓴다.
+        val g = if (c.useMarker && ts - ghostTs < 1.5) ghost else null
+        val h = if (c.useMarker && ts - hintTs < 3.0) hint else null
+        target = g ?: h
+        markerSeen = target != null
 
-        val cands = det.findBalls(px, stride, rx, ry, rw, rh, c.find)
+        cands = det.findBalls(px, stride, rx, ry, rw, rh, c.find)
         associate(cands, ts, c)
 
         // 공으로 볼 만한 궤적 고르기(못 고르면 방금까지 공으로 보던 궤적을 이어 쓴다)
+        val refR = g?.r?.toDouble() ?: (c.targetD / 2.0)
         if (best != null && best !in tracks) best = null
-        pick(c)?.let { best = it }
+        pick(c, refR)?.let { best = it }
         val cur = best
         val fresh = cur != null && cur.lastT() == ts
         seen = fresh
         lastBall = if (fresh) cur!!.last() else null
-        if (cur != null) pitchInfo = "공 ${cur.size}번 봄 · 지름 ${(cur.maxR() * 2).toInt()}px"
 
-        if (!active || cur == null) return null
+        if (cur == null) return null
+        val plan = if (c.sizeMode) planApproach(cur, g, h, c) else plan2D(cur, target, c)
+        pitchInfo = "공 ${cur.size}번 봄 · 지름 ${(cur.maxR() * 2).toInt()}px" +
+            (if (plan != null) " · ${plan.why}" else "")
+        if (!active || plan == null) return null
         if (now < coolUntil) return null
-        val (hx, hy) = if (mk != null && c.tapMarker) mk.x to mk.y else c.hitX to c.hitY
-        val t = when {
-            c.sizeMode -> if (approaching(cur, c)) cur.predictSize(c.targetD.toDouble()) else null
-            mk != null -> cur.predictHitPersp(mk.x.toDouble(), mk.y.toDouble(), max(mk.r * 1.5f, c.unit * 0.04f).toDouble(), c.curve)
-            else -> cur.predictHitPersp(hx.toDouble(), hy.toDouble(), c.radius.toDouble(), c.curve)
-        } ?: return null
-        val at = t - c.offset
+        val at = plan.t - c.offset
         // 다음 프레임을 기다리면 늦을 때 예약한다. 이미 80ms 넘게 지났으면 포기.
         if (at - now > frameDt * 1.5 || now - at > 0.08) return null
+
+        val tm = target
+        val (hx, hy) = if (tm != null && c.tapMarker) tm.x to tm.y else c.hitX to c.hitY
         coolUntil = max(at, now) + c.cooldown
         lastTapTrack = cur.toString()
-        markerTs = -10.0 // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
+        lastHow = plan.why
+        // 공이 노란 원 자리에 오는 순간의 크기를 그 자리의 '도착 크기'로 배운다.
+        plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
+        // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
+        ghostTs = -10.0
+        hintTs = -10.0
         tracks.clear()
         best = null
-        return TapPlan(max(at, now), hx, hy)
+        return TapPlan(max(at, now), hx, hy, plan.why)
+    }
+
+    /** 노란 원을 찾아, 0.2초 넘게 같은 자리·크기로 있으면 목표로 기억한다. */
+    private fun watchMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, c: EngineCfg) {
+        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat())
+        rawMarker = raw
+        if (raw == null) { mkCand = null; return }
+        val first = mkCand
+        val same = first != null && first.solid == raw.solid &&
+            hypot(raw.x - first.x, raw.y - first.y) < max(2f, raw.r * 0.06f) &&
+            abs(raw.r - first.r) < first.r * 0.08f
+        if (!same) { mkCand = raw; mkCandTs = ts; return }
+        if (ts - mkCandTs < 0.2) return
+        if (raw.solid) {
+            // 노란 원은 공 크기쯤이라서, 배운 도착 크기(없으면 기본값)의 절반보다 작을 수 없다.
+            val expect = sizes.at(raw.x / c.unit.toDouble(), raw.y / c.unit.toDouble())?.times(c.unit) ?: (c.targetD / 2.0)
+            if (raw.r < expect * 0.5) return
+            ghost = raw
+            ghostTs = ts
+        } else {
+            hint = raw
+            hintTs = ts
+        }
+    }
+
+    /** t = 도착 시각(초), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름) */
+    private class Plan(val t: Double, val why: String, val learn: DoubleArray? = null)
+
+    /**
+     * 다가오는 공이 '도착'하는 시각.
+     *  - 위치: 원근 궤적이 노란 원 중심을 지나는 순간(크기와 상관없어서 코스마다 크기가 달라도 맞다)
+     *  - 크기: 공이 도착 크기가 되는 순간. 도착 크기는 이 자리에서 배운 크기 → 노란 원 × 배운 비율 → 노란 원 × 1.25 → 기본값 순.
+     *    (노란 원은 도착할 때 공보다 작게 그려진다: 사진에서 노란 원 45px, 도착 직전 공 54px)
+     * 둘 다 있으면 각자 얼마나 믿을 만한지(화면 속 빠르기, 커지는 빠르기)로 가중 평균한다.
+     */
+    private fun planApproach(cur: Tracker, g: Marker?, h: Marker?, c: EngineCfg): Plan? {
+        if (!approaching(cur, g?.r?.toDouble() ?: (c.targetD / 2.0))) return null
+        val p = cur.persp(c.curve) ?: return cur.predictSize(c.targetD.toDouble())?.let { Plan(it, "크기(기본)") }
+        val end = p.sEnd(1.0)
+        val pos = g ?: h
+        val u = c.unit.toDouble()
+
+        // 어디에 도착할지: 노란 원이 있으면 그 자리, 없으면 지금 궤적으로 짐작한 도착 자리
+        val ax: Double
+        val ay: Double
+        if (pos != null) {
+            ax = pos.x.toDouble(); ay = pos.y.toDouble()
+        } else {
+            val lx = cur.last()!!.x / u
+            val ly = cur.last()!!.y / u
+            val guessS = p.sAtRadius((sizes.at(lx, ly) ?: (c.targetD / 2.0 / u)) * u)?.takeIf { it in -0.25..end }
+            ax = guessS?.let { p.x(it) } ?: cur.last()!!.x.toDouble()
+            ay = guessS?.let { p.y(it) } ?: cur.last()!!.y.toDouble()
+        }
+
+        // 도착 크기
+        val rRef: Double
+        val relSig: Double
+        val sizeWhy: String
+        val learned = sizes.at(ax / u, ay / u)
+        val k = sizes.ratio()
+        when {
+            learned != null && sizes.near(ax / u, ay / u) > 0.5 -> { rRef = learned * u; relSig = 0.06; sizeWhy = "배운크기" }
+            g != null && k != null -> { rRef = g.r * k.coerceIn(0.7, 1.8); relSig = 0.08; sizeWhy = "노란원크기" }
+            g != null -> { rRef = g.r * GHOST_TO_BALL; relSig = 0.15; sizeWhy = "노란원크기" }
+            learned != null -> { rRef = learned * u; relSig = 0.12; sizeWhy = "배운크기" }
+            else -> { rRef = c.targetD / 2.0; relSig = 0.2; sizeWhy = "기본크기" }
+        }
+        val sSize = p.sAtRadius(rRef)?.takeIf { it > -0.25 && it < end }
+
+        // 노란 원 자리에 오는 순간(화면에서 실제로 그쪽으로 움직이는 공일 때만)
+        var sPos: Double? = null
+        if (pos != null) {
+            val (s, d) = p.closest(pos.x.toDouble(), pos.y.toDouble(), -0.25, end)
+            val gate = max(if (pos.solid) pos.r * 1.5f else pos.r * 0.6f, c.unit * 0.04f).toDouble()
+            if (d <= gate && s < end - 0.002 && p.speed(s) >= c.unit * 0.3) sPos = s
+        }
+
+        val s = when {
+            sPos != null && sSize != null -> {
+                val posSig = if (pos!!.solid) max(2.0, 0.08 * pos.r) else max(3.0, 0.25 * pos.r)
+                val vp = (posSig / max(p.speed(sPos), 1.0)).let { it * it }
+                val vs = (relSig / max(p.growth(sSize), 0.5)).let { it * it }
+                (sPos / vp + sSize / vs) / (1 / vp + 1 / vs)
+            }
+            sPos != null -> sPos
+            sSize != null -> sSize
+            else -> return null
+        }
+        // 노란 원(진한 원)이 있으면, 도착하는 순간 공이 그 자리에 있어야 한다(아니면 이 공이 아니거나 투수 몸 등).
+        if (g != null && hypot(p.x(s) - g.x, p.y(s) - g.y) > max(g.r * 0.8, c.unit * 0.0125)) return null
+        val why = when {
+            sPos != null && sSize != null -> "위치+$sizeWhy"
+            sPos != null -> "위치"
+            else -> sizeWhy
+        }
+        // 노란 원 자리를 지나는 순간이 또렷하면(화면에서 빨리 움직이고 궤적이 반듯하면) 그때 공 크기를 배운다.
+        var learn: DoubleArray? = null
+        if (g != null && sPos != null && p.speed(sPos) >= c.unit * 0.4 && cur.sizeFitErr() < 0.08) {
+            val rArr = p.r(sPos)
+            if (rArr > g.r * 0.6 && rArr < g.r * 2.5) learn = doubleArrayOf(g.x.toDouble(), g.y.toDouble(), rArr, g.r.toDouble())
+        }
+        return Plan(p.t0 + s, why, learn)
+    }
+
+    /** 화면에서 지점에 도착하는 공(다가오지 않는 게임용) */
+    private fun plan2D(cur: Tracker, mk: Marker?, c: EngineCfg): Plan? {
+        if (cur.speed() < c.unit * 0.25) return null
+        val t = if (mk != null) {
+            cur.predictHitPersp(mk.x.toDouble(), mk.y.toDouble(), max(mk.r * 1.5f, c.unit * 0.04f).toDouble(), c.curve)
+        } else {
+            cur.predictHitPersp(c.hitX.toDouble(), c.hitY.toDouble(), c.radius.toDouble(), c.curve)
+        } ?: return null
+        return Plan(t, "지점")
     }
 
     /** 후보를 기존 궤적에 이어 붙이고, 남은 후보로 새 궤적을 만든다. */
@@ -138,14 +352,15 @@ class Engine {
 
     /**
      * 곧게 다가오는 공인지. 투수 몸이나 배경이 바뀌며 생기는 잔상은 크기가 들쭉날쭉하거나 천천히 변하므로 걸러진다.
+     *  - 5번 이상 따라갔다
      *  - 충분히 커졌다(도착 크기의 30% 이상): 아주 작은 점은 크기 오차가 커서 믿지 않는다
      *  - 빠르게 커진다(1/r 직선 기울기): 날아오는 공은 1초에 몇 배씩 커진다
      *  - 넓이도 함께 커진다
      *  - 1/r 직선에 잘 맞는다
      */
-    private fun approaching(t: Tracker, c: EngineCfg): Boolean {
-        if (t.size < 4) return false
-        if (t.maxR() * 2 < c.targetD * 0.3) return false
+    private fun approaching(t: Tracker, refR: Double): Boolean {
+        if (t.size < 5) return false
+        if (t.maxR() < refR * 0.3) return false
         if (t.approach() < 2.0) return false
         val g = t.growth()
         if (g < 1.3) return false
@@ -155,13 +370,13 @@ class Engine {
         return t.sizeFitErr() < 0.12
     }
 
-    private fun pick(c: EngineCfg): Tracker? {
+    private fun pick(c: EngineCfg, refR: Double): Tracker? {
         var bestT: Tracker? = null
         var bestS = Double.NEGATIVE_INFINITY
         for (t in tracks) {
             if (t.size < 3) continue
             val s = if (c.sizeMode) {
-                if (!approaching(t, c)) continue
+                if (!approaching(t, refR)) continue
                 t.size - t.sizeFitErr() * 20
             } else {
                 if (t.speed() < c.unit * 0.25) continue
@@ -170,5 +385,10 @@ class Engine {
             if (s > bestS) { bestS = s; bestT = t }
         }
         return bestT
+    }
+
+    companion object {
+        /** 배운 것이 없을 때: 도착할 때 공 크기 ÷ 노란 원 크기 (사진에서 잰 값: 도착 직전 54px ÷ 노란 원 45px, 도착은 조금 더 커서) */
+        const val GHOST_TO_BALL = 1.25
     }
 }

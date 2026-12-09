@@ -1,5 +1,6 @@
 package app.autohitter
 
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -372,5 +373,73 @@ class DetectorTest {
             assertEquals("fps=$fps taps=$taps", 1, taps.size)
             assertEquals("fps=$fps", arrive, taps[0], 0.03)
         }
+    }
+
+    /**
+     * 코스마다 도착 크기가 다르다: 투구 전에 노란 원(유령 공)이 도착 자리에 도착 크기로 뜨고, 공을 던지면 사라진다.
+     * 엔진은 공이 그 자리·크기에 오는 순간 노란 원 자리를 탭해야 한다.
+     */
+    @Test
+    fun engineUsesYellowGhostPerPitch() {
+        val w = 300; val h = 400
+        val cfg = EngineCfg(
+            find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
+            sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
+            useMarker = true, tapMarker = true, curve = true, offset = 0.0, cooldown = 0.8, unit = 300f,
+        )
+        // (도착 x, 도착 y, 도착 반지름): 반지름이 코스마다 다르다
+        val pitches = listOf(Triple(110.0, 260.0, 26.0), Triple(200.0, 300.0, 18.0), Triple(150.0, 230.0, 22.0))
+        val eng = Engine()
+        val rec = Recorder()
+        val taps = ArrayList<TapPlan>()
+        val cyc = 2.0
+        val fps = 30.0
+        var t = 0.0
+        while (t < cyc * pitches.size) {
+            val k = (t / cyc).toInt()
+            val (ax, ay, ar) = pitches[k]
+            val lt = t - k * cyc
+            val px = IntArray(w * h) { 0xFF302820.toInt() }
+            fun disk(cx: Double, cy: Double, r: Double, c: Int) {
+                for (y in (cy - r).toInt()..(cy + r).toInt()) for (x in (cx - r).toInt()..(cx + r).toInt()) {
+                    if (x !in 0 until w || y !in 0 until h) continue
+                    if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
+                }
+            }
+            if (lt in 0.3..1.0) disk(ax, ay, ar, 0xFF2ABCE0.toInt()) // 노란 원(0xAABBGGRR = R E0, G BC, B 2A)
+            // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
+            val s = (lt - 1.0) / 0.45
+            if (s >= 0) {
+                val z = 7.0 - 6.0 * s
+                if (z > 0.6) {
+                    val x0 = 150.0; val y0 = 120.0
+                    val bx = x0 + (ax - x0) * (7.0 / z - 1) / 6.0
+                    val by = y0 + (ay - y0) * (7.0 / z - 1) / 6.0
+                    disk(bx, by, ar / z, 0xFFFAFAFA.toInt())
+                }
+            }
+            val plan = eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)
+            plan?.let { taps.add(it) }
+            rec.add(px, w, 0, 0, w, h, t, eng, plan)
+            t += 1 / fps
+        }
+        assertEquals("taps=$taps", pitches.size, taps.size)
+        for ((i, tp) in taps.withIndex()) {
+            val (ax, ay, _) = pitches[i]
+            assertEquals("pitch $i ${tp.how}", i * cyc + 1.45, tp.at, 0.02)
+            assertEquals(ax, tp.x.toDouble(), 2.0)
+            assertEquals(ay, tp.y.toDouble(), 2.0)
+        }
+        assertTrue(eng.sizes.size >= 3)
+        // 기록: 마지막 공이 탭과 함께 남아 있어야 한다
+        val last = rec.last
+        assertTrue("record", last != null && last.any { it.tap != null })
+        val pl = SheetPlan(last!!, 4)
+        // (마지막 공은 0.6초 조용해진 뒤에 남으므로 시험 끝의 공이 아니라 그 앞 공일 수 있다)
+        assertTrue(pl.tapShot != null && taps.any { abs(pl.tapShot!!.ts - it.at) < 0.05 })
+        // 배운 크기는 저장했다 다시 읽어도 같다
+        val m2 = SizeMap(); m2.decode(eng.sizes.encode())
+        assertEquals(eng.sizes.size, m2.size)
+        assertEquals(eng.sizes.ratio()!!, m2.ratio()!!, 0.01)
     }
 }

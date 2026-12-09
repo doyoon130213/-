@@ -5,8 +5,8 @@ import android.content.Context
 /** 설정값. 좌표·크기는 실제 화면 픽셀 기준. */
 class Cfg(ctx: Context) {
     companion object {
-        /** 자동일 때 '공이 도착한 크기' = 화면 짧은 변의 6.3% (KBO 타격 게임 화면에서 잰 값) */
-        const val AUTO_TARGET = 0.063f
+        /** 노란 원도 없고 배운 것도 없을 때 '공이 도착한 크기' = 화면 짧은 변의 6% (게임 사진에서 도착 직전 공 5.6%) */
+        const val AUTO_TARGET = 0.06f
     }
 
     private val sp = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -35,6 +35,8 @@ class Cfg(ctx: Context) {
     @Volatile var useMarker = sp.getBoolean("useMarker", true) // 노란 원(공 올 자리) 쓰기
     @Volatile var tapMarker = sp.getBoolean("tapMarker", true) // 노란 원 자리를 탭
     @Volatile var ballSet = sp.getBoolean("ballSet", true)    // 공을 알려 줬는지(기본: 흰 공)
+    /** 코스별로 배운 '도착할 때 공 크기' (SizeMap.encode) */
+    @Volatile var sizeMap: String = sp.getString("sizeMap", "") ?: ""
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -57,6 +59,13 @@ class Cfg(ctx: Context) {
             sp.edit().putInt("ver", 5).apply()
             save()
         }
+        // 1.5 업데이트: 타이밍을 노란 원 자리 + 코스별 도착 크기로 잡는다. 타이밍 값은 새로 맞춘다.
+        if (sp.getInt("ver", 0) < 6) {
+            offset = 45; target = 0; useMarker = true; tapMarker = true; sizeMode = true
+            sizeMap = ""
+            sp.edit().putInt("ver", 6).apply()
+            save()
+        }
     }
 
     fun hasRegion() = regL >= 0 && regR > regL && regB > regT
@@ -71,7 +80,7 @@ class Cfg(ctx: Context) {
             .putBoolean("sizeMode", sizeMode).putInt("radius", radius).putInt("target", target)
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
-            .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker)
+            .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putString("sizeMap", sizeMap)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

@@ -53,6 +53,7 @@ class CaptureService : Service() {
     private val main = Handler(Looper.getMainLooper())
 
     private val engine = Engine()
+    private val rec = Recorder()
     private var px = IntArray(0)
     @Volatile private var fw = 0
     @Volatile private var fh = 0
@@ -64,6 +65,7 @@ class CaptureService : Service() {
     val seen get() = engine.seen
     val markerSeen get() = engine.markerSeen
     val pitchInfo get() = engine.pitchInfo
+    val learnedCount get() = engine.sizes.size
     @Volatile var taps = 0; private set
     @Volatile var tapFailed = false; private set
     @Volatile var lastBall: Ball? = null; private set   // 화면 좌표
@@ -90,6 +92,7 @@ class CaptureService : Service() {
         super.onCreate()
         instance = this
         cfg = Cfg(this)
+        engine.sizes.decode(cfg.sizeMap)
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
     }
 
@@ -280,6 +283,7 @@ class CaptureService : Service() {
         }
         val ec = engineCfg(s, w, h, learning)
         val plan = engine.frame(px, stride, rx, ry, rw, rh, ts, System.nanoTime() / 1e9, ec, active && !learning)
+        rec.add(px, stride, rx, ry, rw, rh, ts, engine, plan)
         lastBall = engine.lastBall?.let { Ball(it.x / s, it.y / s, it.r / s) }
         if (learning) {
             learn(stride, w, h, ts, s, rx, ry, rw, rh)
@@ -419,8 +423,61 @@ class CaptureService : Service() {
         p.show()
     }
 
+    /** 마지막 공 기록(프레임 묶음)을 그림 한 장으로 사진첩에 저장한다. */
+    fun saveRecord() {
+        capHandler.post {
+            val shots = rec.forSave(System.nanoTime() / 1e9)
+            if (shots.isEmpty()) {
+                say("아직 기록이 없어요. 공을 한 번 던지게 한 뒤 눌러 주세요", 4000)
+                return@post
+            }
+            val head = recordHeader()
+            say("기록 저장 중…")
+            Thread {
+                try {
+                    val bmp = RecordSheet.render(shots, head)
+                    val where = RecordSheet.save(this, bmp)
+                    bmp.recycle()
+                    say("기록을 저장했어요 ($where)", 5000)
+                } catch (e: Throwable) {
+                    say("기록 저장 실패: ${e.message}", 5000)
+                }
+            }.start()
+        }
+    }
+
+    private fun recordHeader(): List<String> {
+        val c = cfg
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
+        val date = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val k = engine.sizes.ratio()?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "-"
+        return listOf(
+            "공 자동 타격기 v$ver · $date",
+            "${fps.toInt()}fps · 타이밍 ${c.offset}ms · 쉬는 시간 ${c.cooldown}ms · 마지막 탭 기준: ${engine.lastHow.ifEmpty { "-" }}",
+            "마지막 공: ${engine.pitchInfo.ifEmpty { "-" }}",
+            "배운 도착 크기 ${engine.sizes.size}개 · 노란원 대비 ${k}배 · 화면 ${screenW}x$screenH · 캡처 ${fw}x$fh",
+            "초록=공으로 본 것  회색=공 후보  노랑=노란 원  주황+=목표  빨간 테두리=탭 순간",
+        )
+    }
+
+    /** 코스별 도착 크기 기록 지우기 */
+    fun clearLearned() {
+        engine.sizes.clear()
+        say("배운 도착 크기를 지웠어요")
+    }
+
+    /** 새로 배운 도착 크기를 저장한다(앱을 다시 켜도 이어서 쓴다). */
+    private fun saveLearned() {
+        val m = engine.sizes
+        if (!m.dirty) return
+        m.dirty = false
+        cfg.sizeMap = m.encode()
+        cfg.save()
+    }
+
     private val uiTick = object : Runnable {
         override fun run() {
+            saveLearned()
             panel?.status()
             guide?.invalidate()
             main.postDelayed(this, 100)
@@ -428,6 +485,7 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
+        saveLearned()
         instance = null
         active = false
         main.removeCallbacksAndMessages(null)
