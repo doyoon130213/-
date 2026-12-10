@@ -44,7 +44,7 @@ data class FindParams(
  * 공이 들어올 자리를 알려 주는 원. 노란 원 = 스트라이크, 초록 원 = 볼(green).
  * solid = 진한 원(공이 도착할 자리에 공 크기로 그린 유령 공), 아니면 자리만 알려 주는 큰 원
  */
-data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean, val green: Boolean = false)
+data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean, val green: Boolean = false, val rgb: Int = 0)
 
 /** 공 후보: 위치·크기(짧은 지름 기준), 픽셀 수, 확실한 부분 비율, 길쭉함, 공다움 점수 */
 data class Cand(val ball: Ball, val count: Int, val seedFrac: Float, val elong: Float, val score: Float)
@@ -154,16 +154,28 @@ class Detector {
     }
 
     /**
+     * 초록 계열인가: 연두~초록~청록. g가 가장 크고, 어느 정도 밝고 선명해야 한다.
+     * 노랑(r이 g에 가깝다)과 하늘색(b가 g에 가깝다)은 제외한다.
+     */
+    private fun isGreenHue(r: Int, g: Int, b: Int): Boolean {
+        if (g < 120 || g < r || g < b) return false
+        val d = g - minOf(r, b)
+        if (d < g * 0.35f) return false
+        return if (r >= b) (r - b) < 0.8f * d else (b - r) <= 0.9f * d
+    }
+
+    /**
      * 공이 들어올 자리를 알려 주는 원을 찾는다. 노란 원 = 스트라이크, 초록 원 = 볼.
      *  - 진한 원(solid): 공이 도착할 자리에 '공 크기 그대로' 그려진 유령 공. 반지름은 진한 부분 넓이로 잰다.
      *  - 반투명한 큰 노란 원(가운데 '4FB' 같은 구종 글자): 자리만 알려 준다.
      * 진한 원이 있으면 그것을, 없으면 가장 큰 원을 돌려준다.
-     * 초록은 잔디·화면 속 초록 표시와 헷갈리기 쉬워서 더 까다롭게 본다:
-     * 선명한 초록의 진한 원만, 영역 가장자리에 걸치지 않고, 크기가 maxGreen 이하이며, 동그란 것만.
+     * 초록은 색조(hue)로 넓게 받는다(연두~청록, 진하거나 연하거나 상관없이 초록 계열이면 된다).
+     * 대신 잔디·화면 속 초록 표시와 헷갈리지 않게 모양을 까다롭게 본다:
+     * 영역 가장자리에 걸치지 않고, 크기가 maxGreen 이하이며, 동그란 것만(반투명한 큰 원은 minGreenHint 이상일 때만).
      */
     fun findMarkers(
         px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float,
-        maxGreen: Float = maxD, greenToo: Boolean = true,
+        maxGreen: Float = maxD, greenToo: Boolean = true, minGreenHint: Float = 0f,
     ): Marker? {
         val n = rw * rh
         if (mask.size < n) { mask = ByteArray(n); queue = IntArray(n) }
@@ -176,12 +188,13 @@ class Detector {
                 val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
                 val ok = r > 140 && g > 110 && r - b > 80 && g - b > 60 && abs(r - g) < 70
                 var code = 0
-                if (ok) {
+                val grn = greenToo && isGreenHue(r, g, b)
+                if (ok && !grn) {
                     // 2 = 진한 노랑(유령 공의 몸통), 1 = 노란 느낌(반투명 원, 테두리 번짐)
                     code = if (r > 200 && g > 160 && b < 100) 2 else 1
-                } else if (greenToo && g >= 150 && g - r >= 45 && g - b >= 60) {
+                } else if (grn) {
                     // 5 = 진한 초록(몸통), 4 = 초록 느낌
-                    code = if (g >= 170 && g - r >= 60 && g - b >= 80) 5 else 4
+                    code = if (g >= 150 && g - minOf(r, b) >= g * 0.45f) 5 else 4
                 }
                 mask[m++] = code.toByte()
                 if (code != 0) any = true
@@ -202,10 +215,13 @@ class Detector {
             mask[s] = 3
             var minX = Int.MAX_VALUE; var maxX = -1; var minY = Int.MAX_VALUE; var maxY = -1
             var cnt = 0; var sx = 0L; var sy = 0L
+            var sr = 0L; var sg = 0L; var sb = 0L
             while (head < tail) {
                 val c = queue[head++]
                 val cx = c % rw; val cy = c / rw
                 cnt++; sx += cx; sy += cy
+                val pv = px[(ry + cy) * stride + rx + cx]
+                sr += pv and 255; sg += (pv shr 8) and 255; sb += (pv shr 16) and 255
                 if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
                 if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
                 for (k in 0 until 4) {
@@ -229,21 +245,24 @@ class Detector {
             if (cnt < bw * bh * 0.3f) continue
             val solid = cores >= cnt * 0.5f && cores >= bw * bh * 0.45f
             if (green) {
-                if (!solid || d > maxGreen) continue
+                if (d > maxGreen) continue
+                // 반투명한 큰 초록 원은 자리만 알려 주는 큰 원일 때만(작은 초록 점·잔디 조각은 제외)
+                if (!solid && (bw + bh) / 4f < minGreenHint) continue
                 // 영역 가장자리에 걸친 덩어리는 잘린 잔디·표시일 수 있다. 동그란 원은 사각형을 약 79% 채운다(꽉 찬 네모는 제외).
                 if (minX == 0 || minY == 0 || maxX == rw - 1 || maxY == rh - 1) continue
                 if (cnt > bw * bh * 0.93f) continue
             }
             val cx = rx + sx.toFloat() / cnt
             val cy = ry + sy.toFloat() / cnt
+            val rgb = (0xFF shl 24) or ((sb / cnt).toInt() shl 16) or ((sg / cnt).toInt() shl 8) or (sr / cnt).toInt()
             if (solid) {
                 if (cores > bestSolidN) {
                     bestSolidN = cores
-                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green)
+                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green, rgb)
                 }
             } else if (cnt > bestAnyN) {
                 bestAnyN = cnt
-                bestAny = Marker(cx, cy, (bw + bh) / 4f, false, false)
+                bestAny = Marker(cx, cy, (bw + bh) / 4f, false, green, rgb)
             }
         }
         return bestSolid ?: bestAny

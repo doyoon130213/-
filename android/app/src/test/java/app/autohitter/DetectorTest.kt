@@ -385,13 +385,14 @@ class DetectorTest {
         offset: Double, fps: Double, breakX: Double = 0.0,
         zone: Zone? = null, skipBall: Boolean = false, skipLow: Boolean = false, useMarker: Boolean = true,
         dropY: Double = 0.0, colors: List<Int>? = null, colorCall: Boolean = true, logFlights: Boolean = false,
+        unseenBall: Boolean = true,
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
             sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
             useMarker = useMarker, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
-            zone = zone, skipBall = skipBall, skipLow = skipLow, colorCall = colorCall,
+            zone = zone, skipBall = skipBall, skipLow = skipLow, colorCall = colorCall, unseenBall = unseenBall,
         )
         val eng = Engine()
         if (logFlights) eng.startFlights()
@@ -791,6 +792,73 @@ class DetectorTest {
             assertEquals(0 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
             assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
         }
+    }
+
+    private fun rgbInt(r: Int, g: Int, b: Int) = (255 shl 24) or (b shl 16) or (g shl 8) or r
+
+    /** 초록은 연두~청록까지 색조로 넓게 받고, 노랑·하늘색은 초록이 아니다. 흐린(반투명) 큰 초록 원도 받는다. */
+    @Test
+    fun greenCoversShadesAndRejectsOthers() {
+        val lime = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, rgbInt(150, 230, 70)) })
+        assertTrue("lime", lime != null && lime.green)
+        val teal = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, rgbInt(50, 200, 140)) })
+        assertTrue("teal", teal != null && teal.green)
+        val soft = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, rgbInt(110, 190, 100)) })
+        assertTrue("soft", soft != null && soft.green)
+        // 노랑에 가까운 연두는 노랑(스트라이크)으로 둔다
+        val yg = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, rgbInt(210, 220, 40)) })
+        assertTrue("yellowish", yg != null && !yg.green)
+        // 하늘색·파랑은 원이 아니다
+        assertNull(markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, rgbInt(40, 200, 205)) }))
+        assertNull(markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, rgbInt(60, 90, 230)) }))
+        // 흐린(반투명) 큰 초록 원은 자리만 알려 주는 원으로 받는다
+        val hint = Detector().findMarkers(
+            markerFrame { disk, _ -> disk(120.0, 200.0, 40.0, rgbInt(60, 140, 70)) }, 300, 0, 0, 300, 400, 4f, 400f, maxGreen = 120f, minGreenHint = 9f,
+        )
+        assertTrue("hint", hint != null && hint.green && !hint.solid)
+        // 지름이 작은 초록 점은 흐린 원으로 안 친다
+        val dot = Detector().findMarkers(
+            markerFrame { disk, _ -> disk(120.0, 200.0, 5.0, rgbInt(60, 140, 70)) }, 300, 0, 0, 300, 400, 4f, 400f, maxGreen = 120f, minGreenHint = 9f,
+        )
+        assertNull(dot)
+        // 색 판정을 끄면 초록은 보지 않는다
+        assertNull(Detector().findMarkers(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, GREEN) }, 300, 0, 0, 300, 400, 4f, 400f, greenToo = false))
+        // 원 색을 읽어 둔다(문제 찾기용)
+        val g = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, GREEN) })!!
+        assertEquals(0x40, g.rgb and 255); assertEquals(0xD8, (g.rgb shr 8) and 255); assertEquals(0x48, (g.rgb shr 16) and 255)
+    }
+
+    /** 초록 원을 못 알아봐도(여기서는 어두운 색) 노란 원은 늘 보이니, 원이 안 보이는 공은 볼로 보고 거른다. */
+    @Test
+    fun treatsUnseenCircleAsBall() {
+        val invisible = rgbInt(70, 80, 75)
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, skipBall = true, colors = listOf(YELLOW, invisible, YELLOW))
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(1, r.eng.takes)
+            assertEquals(2, r.eng.hits)
+            assertEquals(3, r.eng.history.lines().size)
+            assertTrue(r.eng.history, r.eng.history.contains("원을 못 봄") && r.eng.history.contains("안 침"))
+            // 이 판단을 끄면 친다
+            val off = runGhostPitches(0.15, fps, skipBall = true, colors = listOf(YELLOW, invisible, YELLOW), unseenBall = false)
+            assertEquals("fps=$fps taps=${off.taps}", 3, off.taps.size)
+            // '낮은 볼만'일 때는 모르는 공을 친다
+            val low = runGhostPitches(0.15, fps, skipLow = true, colors = listOf(YELLOW, invisible, YELLOW))
+            assertEquals("fps=$fps taps=${low.taps}", 3, low.taps.size)
+            // 원을 아예 안 쓰는 설정이면 거르지 않는다(원이 없는 게임)
+            val noMk = runGhostPitches(0.15, fps, skipBall = true, useMarker = false)
+            assertEquals("fps=$fps taps=${noMk.taps}", 3, noMk.taps.size)
+        }
+    }
+
+    /** 거르기를 끄면 판정 기록에 '거르기 꺼짐'이 남고 모든 공을 친다. */
+    @Test
+    fun recordsHistoryWhenNotSkipping() {
+        val r = runGhostPitches(0.15, 30.0, colors = listOf(YELLOW, GREEN, YELLOW))
+        assertEquals(3, r.taps.size)
+        assertEquals(3, r.eng.hits)
+        assertEquals(0, r.eng.takes)
+        assertTrue(r.eng.history, r.eng.history.contains("거르기 꺼짐"))
     }
 
     // ---------- 감지 영역 자동 인식 (1.10) ----------

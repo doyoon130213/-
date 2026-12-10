@@ -49,6 +49,7 @@ data class EngineCfg(
     val skipLow: Boolean = false,   // 존 아래로 빠지는 공(낮은 볼)은 안 친다
     val zoneMargin: Float = 0f,     // 존 여유(px). +면 존을 넓게, −면 좁게 본다.
     val colorCall: Boolean = true,  // 원 색으로 판정한다: 노란 원 = 스트라이크, 초록 원 = 볼
+    val unseenBall: Boolean = true, // 원도 존도 못 봤으면 볼로 본다
 )
 
 /**
@@ -167,6 +168,17 @@ class Engine {
     var zone: Zone? = null; private set                         // 지금 쓰는 스트라이크 존(기록용)
     @Volatile var lastCall: String = ""; private set            // 마지막 공 판정('낮은 볼 · 안 침' 등)
     @Volatile var takes = 0; private set                        // 볼이라서 안 친 공 수
+    @Volatile var hits = 0; private set                         // 친(연습이면 칠) 공 수
+    @Volatile var markerNote: String = ""; private set          // 지금 보이는 원의 색·크기(문제 찾기용)
+    @Volatile var history: String = ""; private set             // 최근 판정 기록(최근 것이 위)
+    private val hist = ArrayList<String>()
+    private var pitchNo = 0
+    private fun note(s: String) {
+        pitchNo++
+        hist.add(0, "$pitchNo. $s")
+        while (hist.size > 5) hist.removeAt(hist.size - 1)
+        history = hist.joinToString("\n")
+    }
     @Volatile var planNote: String = ""; private set            // 아직 칠 때를 못 정한 이유(문제 찾기용)
     var pathNow: FloatArray? = null; private set                // 이번 프레임에 예측한 궤적(x, y 쌍, 기록용)
     var planDbg: String = ""; private set                       // 이번 프레임의 계산 값(문제 찾기용)
@@ -250,6 +262,7 @@ class Engine {
         if (call != null && ((c.skipBall && call != Call.STRIKE) || (c.skipLow && call == Call.LOW))) {
             takes++
             lastCall = "${call.label} · 안 침 ($callBy)"
+            note("${call.label} → 안 침 ($callBy)")
             pitchInfo += " · ${call.label} → 안 침"
             lastHow = plan.why + "·" + call.label
             lastDbg = planDbg
@@ -264,9 +277,14 @@ class Engine {
         if (call != null) {
             lastCall = "${call.label} · 침 ($callBy)"
             pitchInfo += " · ${call.label}"
+            note("${call.label} → 침 ($callBy)")
         } else if ((c.zone != null || c.colorCall) && (c.skipBall || c.skipLow)) {
             lastCall = "원도 도착 자리도 몰라 그냥 침"
+            note("판정 못 함 → 침")
+        } else {
+            note("거르기 꺼짐 → 침")
         }
+        hits++
 
         val tm = target
         val (hx, hy) = if (tm != null && c.tapMarker) tm.x to tm.y else c.hitX to c.hitY
@@ -323,8 +341,13 @@ class Engine {
 
     /** 노란 원을 찾아, 0.2초 넘게 같은 자리·크기로 있으면 목표로 기억한다. */
     private fun watchMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, c: EngineCfg) {
-        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat(), maxGreen = c.unit * 0.3f, greenToo = c.colorCall)
+        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat(), maxGreen = c.unit * 0.3f, greenToo = c.colorCall, minGreenHint = c.unit * 0.03f)
         rawMarker = raw
+        markerNote = if (raw == null) "" else {
+            val c0 = raw.rgb
+            "${if (raw.green) "초록" else "노랑"}${if (raw.solid) "" else "(흐린 큰 원)"} " +
+                "(${c0 and 255},${(c0 shr 8) and 255},${(c0 shr 16) and 255}) 지름 ${(raw.r * 2).toInt()}px"
+        }
         if (raw == null) { mkCand = null; return }
         val first = mkCand
         val same = first != null && first.solid == raw.solid && first.green == raw.green &&
@@ -378,10 +401,14 @@ class Engine {
             }
             return Call.BALL
         }
-        z ?: return null
-        a ?: return null
-        callBy = plan.where
-        return Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
+        if (z != null && a != null) {
+            callBy = plan.where
+            return Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
+        }
+        // 원도 못 봤고 존으로도 못 가린다: 노란 원은 잘 보이니, 안 보이는 공은 초록(볼)일 가능성이 크다.
+        // (볼은 안 치기를 켠 경우만. 원을 아예 안 쓰거나 '낮은 볼만' 거를 때는 모르는 공을 친다.)
+        if (c.colorCall && c.unseenBall && c.useMarker && c.skipBall) { callBy = "원을 못 봄"; return Call.BALL }
+        return null
     }
     private var callBy = ""
 

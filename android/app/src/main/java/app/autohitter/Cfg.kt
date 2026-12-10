@@ -48,6 +48,9 @@ class Cfg(ctx: Context) {
     @Volatile var skipLow = sp.getBoolean("skipLow", false)    // 낮은 볼(존 아래)은 안 치기
     @Volatile var zoneMargin = sp.getInt("zoneMargin", 0)      // 존 여유(px, +면 넓게)
     @Volatile var colorCall = sp.getBoolean("colorCall", true) // 원 색으로 볼 알기: 노란 원 = 스트라이크, 초록 원 = 볼
+    @Volatile var unseenBall = sp.getBoolean("unseenBall", true) // 원도 존도 못 봤으면 볼로 본다(노란 원은 잘 보이니 안 보이면 초록일 가능성이 크다)
+    /** 연습 모드: 탭은 안 하고 판정만 본다(저장하지 않는다: 켜 둔 채로 잊지 않게) */
+    @Volatile var practice = false
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -57,7 +60,7 @@ class Cfg(ctx: Context) {
     fun resetTuning() {
         motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 3; maxD = 0; sizeMode = true
         radius = 150; target = 0; curve = true; offset = DEFAULT_OFFSET; cooldown = 800; hold = 20; guide = true
-        zoneMargin = 0; colorCall = true
+        zoneMargin = 0; colorCall = true; unseenBall = true
         color = 0xFFFFFF; ballSet = true
         save()
     }
@@ -106,7 +109,7 @@ class Cfg(ctx: Context) {
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
             .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putString("sizeMap", sizeMap)
             .putInt("zoneL", zoneL).putInt("zoneT", zoneT).putInt("zoneR", zoneR).putInt("zoneB", zoneB)
-            .putBoolean("skipBall", skipBall).putBoolean("skipLow", skipLow).putInt("zoneMargin", zoneMargin).putBoolean("colorCall", colorCall)
+            .putBoolean("skipBall", skipBall).putBoolean("skipLow", skipLow).putInt("zoneMargin", zoneMargin).putBoolean("colorCall", colorCall).putBoolean("unseenBall", unseenBall)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

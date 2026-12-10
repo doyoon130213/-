@@ -384,9 +384,13 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         s.toggle("원 색으로 볼 알기 (노랑=스트라이크, 초록=볼)", { cfg.colorCall }) { cfg.colorCall = it; refresh() }
         s.toggle("볼은 안 치기", { cfg.skipBall }) { cfg.skipBall = it; refresh() }
         s.toggle("낮은 볼은 안 치기 (존 아래)", { cfg.skipLow }) { cfg.skipLow = it; refresh() }
+        s.toggle("원이 안 보이면 볼로 보기", { cfg.unseenBall }) { cfg.unseenBall = it }
         s.gap(4)
         zoneBtn = btn("스트라이크 존", 12f) { edit(GuideView.ZONE) }
         s.addView(zoneBtn)
+
+        s.label("연습")
+        s.toggle("연습 모드 (탭은 안 하고 판정만 보기)", { cfg.practice }) { cfg.practice = it; refresh() }
 
         s.label("자세한 상태")
         detailTv = text("", 12f, mut)
@@ -505,7 +509,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         cfg.needsZone() -> "낮은 볼을 거르려면 설정의 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
+        svc.active && cfg.practice -> "연습 중 · 탭은 안 해요. 설정 › 자세한 상태에서 판정을 보세요" to green
         svc.active -> "작동 중 · ■ 정지를 누르면 멈춰요" to green
+        !cfg.skipBall && !cfg.skipLow -> "볼 거르기가 꺼져 있어요 (설정 › '볼은 안 치기'를 켜세요) · ▶ 시작" to warn
         else -> "준비 완료! ▶ 시작을 누르세요" to green
     }
 
@@ -546,7 +552,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         mini?.let { b ->
             // 줄인 버튼: 시작/정지만. 글이 바뀔 때만 다시 칠한다(100ms마다 불린다).
             val busy = learnBusy()
-            val t = if (busy) "… 인식 중" else if (svc.active) "■ 정지" else "▶ 시작"
+            val t = if (busy) "… 인식 중" else if (svc.active) (if (cfg.practice) "■ 연습중" else "■ 정지") else "▶ 시작"
             if (b.text.toString() != t) {
                 b.text = t
                 b.background = when {
@@ -558,15 +564,16 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             return
         }
         if (panelView == null) return
-        val st = if (svc.active) "● 작동 중" else "○ 대기"
+        val st = if (svc.active) (if (cfg.practice) "● 연습 중" else "● 작동 중") else "○ 대기"
         val skipping = (cfg.skipBall || cfg.skipLow) && (cfg.hasZone() || cfg.colorCall)
         val takes = if (skipping || svc.takes > 0) " · 거른 볼 ${svc.takes}" else ""
-        statusTv.text = "$st · 탭 ${svc.taps}$takes"
+        statusTv.text = if (cfg.practice) "$st · 칠 공 ${svc.hits}$takes" else "$st · 탭 ${svc.taps}$takes"
         if (settingsOpen) {
-            val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
+            val mk = svc.markerNote.let { if (it.isEmpty()) "원: 안 보임" else "원: $it" }
             val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
             val call = if (skipping && svc.lastCall.isNotEmpty()) "\n판정: ${svc.lastCall}" else ""
-            detailTv.text = "공 ${if (svc.seen) "보임" else "없음"}$mk · ${svc.fps.toInt()}fps$info$call"
+            val hist = svc.history.let { if (it.isEmpty()) "" else "\n최근 판정\n$it" }
+            detailTv.text = "공 ${if (svc.seen) "보임" else "없음"} · ${svc.fps.toInt()}fps\n$mk$info$call$hist"
             if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
         }
         val (msg, color) = nextStep()

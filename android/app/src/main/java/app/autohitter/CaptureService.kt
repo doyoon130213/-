@@ -67,6 +67,9 @@ class CaptureService : Service() {
     val pitchInfo get() = engine.pitchInfo
     val learnedCount get() = engine.sizes.size
     val takes get() = engine.takes
+    val hits get() = engine.hits
+    val markerNote get() = engine.markerNote
+    val history get() = engine.history
     val lastCall get() = engine.lastCall
     @Volatile var taps = 0; private set
     @Volatile var tapFailed = false; private set
@@ -301,6 +304,7 @@ class CaptureService : Service() {
             return
         }
         if (plan == null) return
+        if (c.practice) return // 연습 모드: 판정만 보고 탭은 하지 않는다
         val x = plan.x / s
         val y = plan.y / s
         val hold = c.hold.toLong()
@@ -340,7 +344,7 @@ class CaptureService : Service() {
             offset = c.offset / 1000.0, cooldown = c.cooldown / 1000.0,
             unit = unit,
             zone = if (c.hasZone()) Zone(c.zoneL * s, c.zoneT * s, c.zoneR * s, c.zoneB * s) else null,
-            skipBall = c.skipBall, skipLow = c.skipLow, zoneMargin = c.zoneMargin * s, colorCall = c.colorCall,
+            skipBall = c.skipBall, skipLow = c.skipLow, zoneMargin = c.zoneMargin * s, colorCall = c.colorCall, unseenBall = c.unseenBall,
         )
     }
 

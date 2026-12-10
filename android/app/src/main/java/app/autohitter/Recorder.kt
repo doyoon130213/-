@@ -52,7 +52,11 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
         ring[head] = Shot(
             ts, w, h, sc, rx, ry, buf,
             e.cands.map { it.ball }, if (e.seen) e.lastBall else null, e.rawMarker, e.target, tap, e.pitchInfo, e.zone,
-            e.pathNow, if (e.seen) e.planNote else "",
+            e.pathNow,
+            listOfNotNull(
+                if (e.seen && e.planNote.isNotEmpty()) e.planNote else null,
+                if (e.rawMarker != null) "원 ${e.markerNote}" else null,
+            ).joinToString(" · "),
         )
         head = (head + 1) % cap
         if (e.seen || e.rawMarker != null || tap != null) {
