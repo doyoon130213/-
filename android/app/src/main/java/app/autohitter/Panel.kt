@@ -293,7 +293,10 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             timingTv,
             btn("+1", 13f) { nudge(1) }, btn("+10", 13f) { nudge(10) },
         ))
-        col.gap(6)
+        col.gap(4)
+        // 볼 거르기: 게임이 볼일 때 공 올 자리를 초록 원으로 띄운다. 그 공은 치지 않고 보낸다.
+        col.toggle("볼 거르기 (초록 원이 뜨면 안 침)", { cfg.takeBalls }) { cfg.takeBalls = it }
+        col.gap(4)
         col.addView(btn("📷 마지막 공 기록 저장", 12f) { svc.saveRecord() })
 
         col.gap(8)
@@ -335,7 +338,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.toggle("노란 원 자리를 탭", { cfg.tapMarker }) { cfg.tapMarker = it }
         learnedTv = text("", 12f, mut)
         a.addView(learnedTv)
-        a.addView(btn("배운 도착 크기 지우기", 12f) { svc.clearLearned(); refresh() })
+        a.addView(btn("배운 것 지우기 (도착 크기·구속별 보정)", 12f) { svc.clearLearned(); refresh() })
 
         a.label("언제 탭할까")
         a.seg(listOf("공이 커지면", "지점에 도착"), { if (cfg.sizeMode) 0 else 1 }) { cfg.sizeMode = it == 0 }
@@ -427,8 +430,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
 
     private fun learnedText(): String {
         val n = svc.learnedCount
-        return if (n == 0) "배운 도착 크기: 아직 없음 (노란 원이 뜨는 공을 치면 배워요)"
+        val size = if (n == 0) "배운 도착 크기: 아직 없음 (노란 원이 뜨는 공을 치면 배워요)"
         else "배운 도착 크기: 공 ${n}개 (코스마다 따로 기억)"
+        return "$size\n구속별 보정: ${svc.speedLearned}"
     }
 
     fun status() {
@@ -440,8 +444,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         }
         if (panelView == null) return
         val st = if (svc.active) "● 작동 중" else "○ 대기"
-        val mk = if (cfg.useMarker) (if (svc.markerSeen) " · 노란원 ✓" else "") else ""
-        val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" }
+        val mk = if (cfg.useMarker && svc.markerSeen) (if (svc.markerGreen) " · 초록원(볼)" else " · 노란원 ✓") else ""
+        val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" } +
+            svc.speedInfo.let { if (it.isEmpty()) "" else "\n$it" }
         statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
         if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
         val (msg, color) = nextStep()

@@ -7,6 +7,7 @@ import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /** 탭 예약: at = 탭할 시각(초, nanoTime 기준), x/y = 캡처 프레임 좌표, how = 무엇을 기준으로 잡았는지 */
 data class TapPlan(val at: Double, val x: Float, val y: Float, val how: String)
@@ -20,6 +21,7 @@ data class EngineCfg(
     val useMarker: Boolean, val tapMarker: Boolean, val curve: Boolean,
     val offset: Double, val cooldown: Double,
     val unit: Float,          // 화면 짧은 변 길이(프레임 px). 거리 기준값을 이것에 비례해 잡는다.
+    val takeBalls: Boolean = false, // 볼 거르기: 초록 원(볼)이 뜬 공은 치지 않는다
 )
 
 /**
@@ -100,6 +102,114 @@ class SizeMap(private val maxN: Int = 40) {
 }
 
 /**
+ * 구속별 타이밍 보정.
+ * 공마다 '던진 뒤 도착까지 걸린 시간(비행 시간, 짧을수록 빠른 공)'과 '탭할 때 예측한 도착 시각 - 실제 도착 시각'을 모아
+ * 비행 시간에 대한 직선으로 맞춘다. 공은 날아오며 조금씩 느려져서(공기 저항) 탭할 때(도착 0.15초 전쯤)의 빠르기로
+ * 이어 본 예측은 실제보다 조금 이르다. 그 차이가 구속마다 달라서(느린 공일수록 남은 시간이 길어 더 이르다) 이것으로 맞춘다.
+ * 전체 평균(사용자가 맞춘 타이밍)은 건드리지 않고 빠른 공과 느린 공 사이의 차이만, 그 차이가 잡음보다 뚜렷할 때만 보정한다.
+ */
+class SpeedMap(private val maxN: Int = 40) {
+    private val fs = ArrayList<Double>()   // 비행 시간(초)
+    private val es = ArrayList<Double>()   // 예측한 도착 시각 - 실제 도착 시각(초)
+    @Volatile var dirty = false
+    val size @Synchronized get() = fs.size
+
+    @Synchronized fun clear() { fs.clear(); es.clear(); dirty = true }
+
+    @Synchronized fun add(f: Double, e: Double) {
+        fs.add(f); es.add(e)
+        while (fs.size > maxN) { fs.removeAt(0); es.removeAt(0) }
+        dirty = true
+    }
+
+    /** 비행 시간이 f초인 공은 예측한 도착 시각에서 이만큼(초) 뺀다(+면 일찍 친다). 아직 모르면 0. */
+    @Synchronized fun corr(f: Double): Double {
+        val m = model() ?: return 0.0
+        return (m[1] * (f - m[0])).coerceIn(-MAX_CORR, MAX_CORR)
+    }
+
+    /** [평균 비행 시간, 기울기(초/초)]. 공이 모자라거나 구속이 다 비슷하면 null. */
+    @Synchronized fun model(): DoubleArray? {
+        val n = fs.size
+        if (n < MIN_N) return null
+        var keep = BooleanArray(n) { true }
+        var out: DoubleArray? = null
+        for (pass in 0..1) {
+            var k = 0; var sf = 0.0; var se = 0.0
+            for (i in 0 until n) if (keep[i]) { k++; sf += fs[i]; se += es[i] }
+            if (k < MIN_N) return null
+            val mf = sf / k; val me = se / k
+            var sxx = 0.0; var sxy = 0.0
+            for (i in 0 until n) if (keep[i]) { val d = fs[i] - mf; sxx += d * d; sxy += d * (es[i] - me) }
+            // 구속이 거의 같은 공만 있으면 기울기를 알 수 없다
+            if (sxx / k < MIN_SPREAD * MIN_SPREAD) return null
+            val b = sxy / sxx
+            // 기울기가 잡음보다 뚜렷할 때만 믿는다: t = 기울기 ÷ 표준오차. t가 2 이하면 0, 클수록 그대로 쓴다
+            // (공이 적거나 들쭉날쭉하면 구속 차이가 없는 것과 구분이 안 되므로 보정하지 않는다).
+            var ss = 0.0
+            for (i in 0 until n) if (keep[i]) { val r = es[i] - me - b * (fs[i] - mf); ss += r * r }
+            val se2 = max(ss / (k - 2), NOISE_FLOOR * NOISE_FLOOR) / sxx
+            val w = max(0.0, 1 - T_MIN * T_MIN * se2 / (b * b + 1e-12))
+            out = doubleArrayOf(mf, (b * w).coerceIn(-MAX_SLOPE, MAX_SLOPE))
+            if (pass == 0) {
+                // 크게 벗어난 기록(잘못 잰 것)은 빼고 다시 맞춘다
+                val res = DoubleArray(n) { abs(es[it] - me - b * (fs[it] - mf)) }
+                val sorted = (0 until n).filter { keep[it] }.map { res[it] }.sorted()
+                val lim = max(3 * 1.4826 * sorted[sorted.size / 2], 0.012)
+                keep = BooleanArray(n) { res[it] <= lim }
+            }
+        }
+        return out
+    }
+
+    /** 사람이 읽는 요약: 빠른 공·느린 공을 얼마나 일찍(+)/늦게(-) 치게 보정하는지 */
+    @Synchronized fun describe(): String {
+        val m = model() ?: return if (fs.isEmpty()) "아직 없음" else "공 ${fs.size}개 (더 모으는 중)"
+        if (abs(corr(m[0] - 0.06)) < 0.0005 && abs(corr(m[0] + 0.06)) < 0.0005) return "공 ${fs.size}개 · 구속에 따른 차이 없음(보정 안 함)"
+        fun ms(v: Double) = (v * 1000).let { if (it >= 0) "+%.0f".format(Locale.US, it) else "%.0f".format(Locale.US, it) }
+        return "공 ${fs.size}개 · 빠른 공(${kmh(m[0] - 0.06)}km/h) ${ms(corr(m[0] - 0.06))}ms · 느린 공(${kmh(m[0] + 0.06)}km/h) ${ms(corr(m[0] + 0.06))}ms"
+    }
+
+    @Synchronized fun encode(): String = fs.indices.joinToString(";") {
+        String.format(Locale.US, "%.4f,%.4f", fs[it], es[it])
+    }
+
+    @Synchronized fun decode(s: String) {
+        fs.clear(); es.clear()
+        for (p in s.split(';')) {
+            val f = p.split(',')
+            if (f.size != 2) continue
+            val fl = f[0].toDoubleOrNull() ?: continue
+            val e = f[1].toDoubleOrNull() ?: continue
+            if (fl !in FLIGHT_MIN..FLIGHT_MAX || abs(e) > 0.1) continue
+            fs.add(fl); es.add(e)
+        }
+        while (fs.size > maxN) { fs.removeAt(0); es.removeAt(0) }
+        dirty = false
+    }
+
+    companion object {
+        const val MIN_N = 8
+        const val MIN_SPREAD = 0.025
+        /** 기울기를 믿기 시작하는 t 값(기울기 ÷ 표준오차) */
+        const val T_MIN = 2.0
+        /** 도착 시각을 재는 정확도의 하한(초): 이보다 고르게 맞아도 이만큼은 흔들린다고 본다 */
+        const val NOISE_FLOOR = 0.003
+        const val MAX_SLOPE = 0.3
+        const val MAX_CORR = 0.025
+        /** 던진 뒤 도착까지 걸리는 시간으로 그럴듯한 범위(초) */
+        const val FLIGHT_MIN = 0.25
+        const val FLIGHT_MAX = 1.2
+        /**
+         * 비행 시간(초) → 구속(km/h). 투수 손에서 홈 플레이트까지 약 16.2m를 공기 저항으로 조금씩 느려지며 날아온다고 보고
+         * 처음 빠르기(전광판 구속)로 바꾼다: 16.2m ÷ 0.955(평균/처음) × 3.6 ≈ 61.
+         */
+        const val KMH_K = 61.0
+        fun kmh(flight: Double): Int = (KMH_K / flight).toInt()
+    }
+}
+
+/**
  * 캡처한 프레임을 받아 공을 따라가고, 칠 때가 되면 탭 예약을 돌려준다.
  * 안드로이드와 상관없는 순수 계산이라 컴퓨터에서 실제 게임 화면으로 시험할 수 있다.
  *
@@ -116,6 +226,7 @@ class Engine {
     var frameDt = 1 / 30.0; private set
     private var lastTs = 0.0
     private var coolUntil = 0.0
+    private var coolPending = false     // 쉬는 시간이 아직 안 끝났다(끝날 때 지난 공의 흔적을 치운다)
 
     // 노란 원: 0.2초 넘게 같은 자리·같은 크기로 있어야 인정한다(날아오는 금색 공을 노란 원으로 착각하지 않게).
     private var mkCand: Marker? = null      // 지켜보기 시작한 원(처음 모습)
@@ -124,11 +235,27 @@ class Engine {
     private var ghostTs = -10.0
     private var hint: Marker? = null        // 큰 원 = 자리만
     private var hintTs = -10.0
+    private var mkSame = false              // 이번 프레임의 원이 지켜보던 원과 같은지
+    private var markerOnTs = -10.0          // 표시 원이 마지막으로 화면에 떠 있던 시각(공을 던지기 전)
+
+    // 구속: 진한 원(유령 공)이 사라진 순간 = 공을 던진 순간. 그때부터 도착까지 걸린 시간으로 구속을 잰다.
+    val speeds = SpeedMap()
+    private var releaseTs = -10.0
+    // 탭한 뒤에도 그 공을 도착할 때까지 따라가 실제 도착 시각을 잰다(구속별 예측 오차를 배우려고).
+    private var follow: Tracker? = null
+    private var followRef = 0.0             // 그 공의 도착 크기(반지름)
+    private var followRaw = 0.0             // 탭할 때 예측한 도착 시각(구속 보정 전)
+    private var followRel = -10.0           // 그 공을 던진 시각
+    private var followUntil = 0.0
+    var speedCorrection = true                                  // 구속별 보정을 쓸지(시험용으로 끌 수 있게)
+    @Volatile var speedInfo: String = ""; private set          // 마지막 공의 구속(화면 표시용)
+    @Volatile var lastFlight = 0.0; private set                 // 마지막 공이 던진 뒤 도착까지 걸린 시간(초, 0 = 모름)
 
     // 화면 표시·기록용 상태
     @Volatile var seen = false; private set
     @Volatile var lastBall: Ball? = null; private set          // 프레임 좌표
     @Volatile var markerSeen = false; private set
+    @Volatile var markerGreen = false; private set             // 지금 목표가 초록 원(볼)인지
     @Volatile var pitchInfo: String = ""; private set
     @Volatile var lastHow: String = ""; private set
     var rawMarker: Marker? = null; private set                  // 이번 프레임에 찾은 노란 원
@@ -142,9 +269,14 @@ class Engine {
         best = null
         lastTs = 0.0
         coolUntil = 0.0
+        coolPending = false
         ghostTs = -10.0
         hintTs = -10.0
         mkCand = null
+        mkSame = false
+        markerOnTs = -10.0
+        releaseTs = -10.0
+        follow = null
     }
 
     fun frame(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, now: Double, c: EngineCfg, active: Boolean): TapPlan? {
@@ -160,9 +292,16 @@ class Engine {
         val h = if (c.useMarker && ts - hintTs < 3.0) hint else null
         target = g ?: h
         markerSeen = target != null
+        markerGreen = target?.green == true
 
         cands = det.findBalls(px, stride, rx, ry, rw, rh, c.find)
-        associate(cands, ts, c)
+        associate(followBall(cands, ts, c), ts, c)
+        // 쉬는 시간(친 공이 지나갈 때까지) 동안 생긴 궤적은 지난 공의 흔적(공 뒤의 배경 변화 등)이다.
+        // 쉬는 시간이 끝날 때 지금 안 보이는 궤적은 버린다(오래된 궤적으로 엉뚱하게 치지 않게).
+        if (coolPending && now >= coolUntil) {
+            coolPending = false
+            tracks.removeAll { ts - it.lastT() > frameDt * 1.5 }
+        }
 
         // 공으로 볼 만한 궤적 고르기(못 고르면 방금까지 공으로 보던 궤적을 이어 쓴다)
         val refR = g?.r?.toDouble() ?: (c.targetD / 2.0)
@@ -172,6 +311,13 @@ class Engine {
         val fresh = cur != null && cur.lastT() == ts
         seen = fresh
         lastBall = if (fresh) cur!!.last() else null
+        // 표시 원(노란/초록 원)이 떠 있는 동안은 공을 던지기 전이다. 단, 날아오는 금색 공이 원으로 잡힌 것은 빼고.
+        val raw = rawMarker
+        if (raw != null && mkSame && ts - mkCandTs < MARKER_MAX_SHOW) {
+            val b = lastBall
+            val isBall = b != null && hypot(raw.x - b.x, raw.y - b.y) < max(raw.r, b.r) * 0.5 && raw.r / max(b.r, 0.5f) in 0.6f..1.6f
+            if (!isBall) markerOnTs = ts
+        }
 
         if (cur == null) return null
         val plan = if (c.sizeMode) planApproach(cur, g, h, c) else plan2D(cur, target, c)
@@ -182,6 +328,25 @@ class Engine {
         val at = plan.t - c.offset
         // 다음 프레임을 기다리면 늦을 때 예약한다.
         if (at - now > frameDt * 1.5) return null
+        // 노란 원이 아직 떠 있으면 공을 던지기 전이다(원이 투수 몸에 겹쳐 뜰 때 움직이는 몸을 공으로 착각하기 쉽다).
+        if (c.useMarker && ts - markerOnTs < MARKER_HOLD) {
+            pitchInfo += " · 던지기 전이라 안 침"
+            return null
+        }
+        // 볼 거르기: 초록 원(볼)이 뜬 공은 치지 않고 그냥 보낸다.
+        if (c.useMarker && c.takeBalls && (g ?: h)?.green == true) {
+            pitchInfo += " · 볼(초록 원)이라 안 침"
+            coolUntil = max(max(at, now) + c.cooldown, plan.t + 0.3)
+            coolPending = true
+            lastTapTrack = cur.toString()
+            lastHow = "볼 거름"
+            startFollow(cur, plan)
+            ghostTs = -10.0
+            hintTs = -10.0
+            tracks.clear()
+            best = null
+            return null
+        }
         // 칠 때가 지났어도 공이 아직 도착 전이면 바로 친다(안 치는 것보다 낫다).
         if (now > plan.t + 0.03) {
             pitchInfo += " · 너무 늦게 알아채 못 침"
@@ -193,10 +358,13 @@ class Engine {
         val (hx, hy) = if (tm != null && c.tapMarker) tm.x to tm.y else c.hitX to c.hitY
         // 이 공이 지나갈 때까지는(도착 + 0.3초) 다시 치지 않는다(쉬는 시간을 짧게 해도 같은 공을 두 번 치지 않게).
         coolUntil = max(max(at, now) + c.cooldown, plan.t + 0.3)
+        coolPending = true
         lastTapTrack = cur.toString()
         lastHow = plan.why
         // 공이 노란 원 자리에 오는 순간의 크기를 그 자리의 '도착 크기'로 배운다.
-        plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
+        if (g?.green != true) plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
+        // 탭한 뒤에도 이 공이 실제로 도착하는 순간을 재서 구속별 오차를 배운다.
+        startFollow(cur, plan)
         // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
         ghostTs = -10.0
         hintTs = -10.0
@@ -209,11 +377,22 @@ class Engine {
     private fun watchMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, c: EngineCfg) {
         val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat())
         rawMarker = raw
-        if (raw == null) { mkCand = null; return }
         val first = mkCand
-        val same = first != null && first.solid == raw.solid &&
+        if (raw == null) {
+            // 자리 잡고 떠 있던 원이 사라졌다 = 공을 던졌다. 그 전부터 따라가던 것(투수 몸 등)은 공이 아니다.
+            if (first != null && ts - mkCandTs >= 0.2 && ts - mkCandTs < MARKER_MAX_SHOW + 0.2) {
+                tracks.clear(); best = null
+                // 진한 원(유령 공)은 공을 던지는 순간 사라진다(앞 장과 이번 장 사이). 큰 원은 그보다 먼저 사라지므로 쓰지 않는다.
+                if (first.solid) releaseTs = ts - frameDt * 0.5
+            }
+            mkCand = null
+            mkSame = false
+            return
+        }
+        val same = first != null && first.solid == raw.solid && first.green == raw.green &&
             hypot(raw.x - first.x, raw.y - first.y) < max(2f, raw.r * 0.06f) &&
             abs(raw.r - first.r) < first.r * 0.08f
+        mkSame = same
         if (!same) { mkCand = raw; mkCandTs = ts; return }
         if (ts - mkCandTs < 0.2) return
         if (raw.solid) {
@@ -228,8 +407,85 @@ class Engine {
         }
     }
 
-    /** t = 도착 시각(초), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름) */
-    private class Plan(val t: Double, val why: String, val learn: DoubleArray? = null)
+    /** 탭한(또는 볼이라 보낸) 공을 도착할 때까지 계속 따라가기 시작한다. */
+    private fun startFollow(cur: Tracker, plan: Plan) {
+        if (follow != null) finishFollow()
+        if (plan.r <= 0) return
+        follow = cur
+        followRef = plan.r
+        followRaw = plan.raw
+        followRel = releaseTs
+        followUntil = plan.raw + 0.15
+        val fl = plan.raw - releaseTs
+        lastFlight = 0.0
+        speedInfo = if (fl in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) speedText(fl, false) else ""
+    }
+
+    /** 따라가는 공에 이번 프레임 후보를 붙인다. 붙인 후보는 빼고 나머지를 돌려준다(새 궤적을 만들지 않게). */
+    private fun followBall(cands: List<Cand>, ts: Double, c: EngineCfg): List<Cand> {
+        val f = follow ?: return cands
+        if (ts > followUntil) { finishFollow(); return cands }
+        val e = f.expect(ts) ?: run { finishFollow(); return cands }
+        val gate = max(3.0 * e.r + 12, c.unit * 0.05)
+        var bi = -1
+        var bc = Double.MAX_VALUE
+        for ((i, cd) in cands.withIndex()) {
+            val d = hypot((cd.ball.x - e.x).toDouble(), (cd.ball.y - e.y).toDouble())
+            if (d > gate) continue
+            val ratio = cd.ball.r / max(e.r, 0.5f)
+            if (ratio < 0.7f || ratio > 1.5f) continue
+            val cost = d / gate + abs(ln(ratio.toDouble()))
+            if (cost < bc) { bc = cost; bi = i }
+        }
+        if (bi < 0) {
+            if (ts - f.lastT() > 0.1) finishFollow() // 놓쳤다
+            return cands
+        }
+        val resets = f.resets
+        f.add(ts, cands[bi].ball)
+        // 엉뚱한 것이 붙어 궤적이 끊겼으면 그만둔다
+        if (f.resets != resets) { follow = null; return cands }
+        if (f.last()!!.r >= followRef * 1.05) finishFollow()
+        return cands.filterIndexed { i, _ -> i != bi }
+    }
+
+    /**
+     * 따라가던 공이 도착했거나(도착 크기를 넘음) 사라졌다. 도착 가까이에서 잰 크기로 실제 도착 시각을 구해
+     * '탭할 때 예측한 도착 시각'과 비교하고, 비행 시간(구속)과 함께 기록한다.
+     */
+    private fun finishFollow() {
+        val f = follow ?: return
+        follow = null
+        val fl0 = followRaw - followRel
+        var flight = if (fl0 in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) fl0 else 0.0
+        var measured = false
+        // 도착 크기의 60% 넘게 커진 것까지 봤으면, 40% 넘는 점들(도착 0.1초 안쪽)로 도착 순간을 잰다.
+        if (f.maxR() >= followRef * 0.6) {
+            val tr = f.timeAtRadius(followRef, followRef * 0.4)
+            if (tr != null && tr.second < 0.05) {
+                val err = followRaw - tr.first
+                val fl = tr.first - followRel
+                if (abs(err) < 0.08) {
+                    if (fl in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) {
+                        speeds.add(fl, err)
+                        flight = fl
+                    }
+                    measured = true
+                }
+            }
+        }
+        lastFlight = if (measured) flight else 0.0
+        speedInfo = if (flight > 0) speedText(flight, measured) else ""
+    }
+
+    private fun speedText(flight: Double, measured: Boolean): String =
+        "구속 약 ${SpeedMap.kmh(flight)}km/h · 던진 뒤 ${String.format(Locale.US, "%.2f", flight)}초에 도착" + (if (measured) "" else "(예상)")
+
+    /**
+     * t = 도착 시각(초, 구속 보정 후), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름),
+     * raw = 구속 보정 전 도착 시각, r = 도착할 때 공 반지름(따라가며 실제 도착을 잴 때 쓴다)
+     */
+    private class Plan(val t: Double, val why: String, val learn: DoubleArray? = null, val raw: Double = t, val r: Double = 0.0)
 
     /**
      * 다가오는 공이 '도착'하는 시각.
@@ -344,7 +600,13 @@ class Engine {
             val rArr = p.r(sPos)
             if (rArr > g.r * 0.6 && rArr < g.r * 2.5) learn = doubleArrayOf(g.x.toDouble(), g.y.toDouble(), rArr, g.r.toDouble())
         }
-        return Plan(p.t0 + s, why, learn)
+        // 구속 보정: 던진 순간을 알면 비행 시간(=구속)으로, 그 구속의 공들이 예측보다 얼마나 일찍/늦게 왔는지 배운 만큼 맞춘다.
+        val raw = p.t0 + s
+        val fl = raw - releaseTs
+        val corr = if (speedCorrection && fl in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) speeds.corr(fl) else 0.0
+        val ms = (corr * 1000).toInt()
+        val why2 = if (ms != 0) "$why·구속보정${if (ms > 0) "+" else ""}${ms}ms" else why
+        return Plan(raw - corr, why2, learn, raw, rRef)
     }
 
     /** 화면에서 지점에 도착하는 공(다가오지 않는 게임용) */
@@ -443,5 +705,9 @@ class Engine {
         const val MIN_PLAN_FRAC = 0.2
         const val MIN_PLAN_FRAC_GHOST = 0.25
         const val MIN_PLAN_FRAC_BEND = 0.3
+        /** 표시 원이 사라진 뒤에도 이만큼은 '아직 떠 있다'고 본다(한두 장 못 찾는 것 대비) */
+        const val MARKER_HOLD = 0.045
+        /** 이보다 오래 계속 떠 있는 '원'은 표시 원이 아니라 배경(노란 광고판 등)이다 */
+        const val MARKER_MAX_SHOW = 4.0
     }
 }

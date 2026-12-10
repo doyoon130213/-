@@ -35,6 +35,7 @@ object RecordSheet {
         val pCand = stroke(0xFF9AA4AE.toInt(), 1.5f)
         val pBall = stroke(0xFF3DFF7A.toInt(), 3f)
         val pRaw = stroke(0xFFFFE033.toInt(), 2.5f)
+        val pRawBall = stroke(0xFFC77DFF.toInt(), 2.5f)   // 초록 원(볼)은 보라로(초록은 '공으로 본 것')
         val pTgt = stroke(0xFFFF9A2E.toInt(), 2.5f)
         val pTap = stroke(0xFFFF3B3B.toInt(), 6f)
         val small = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 22f }
@@ -54,7 +55,7 @@ object RecordSheet {
             c.save()
             c.clipRect(x0, y0, x0 + pl.tw, y0 + pl.th)
             for (b in s.cands) c.drawCircle(pl.sx(i, s, b.x), pl.sy(i, s, b.y), pl.sr(s, b.r) + 3, pCand)
-            s.raw?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r), pRaw) }
+            s.raw?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r), if (it.green) pRawBall else pRaw) }
             s.target?.let {
                 val x = pl.sx(i, s, it.x); val y = pl.sy(i, s, it.y); val d = 10f
                 c.drawLine(x - d, y, x + d, y, pTgt); c.drawLine(x, y - d, x, y + d, pTgt)

@@ -40,8 +40,15 @@ data class FindParams(
     }
 }
 
-/** 노란 원. solid = 진한 원(공이 도착할 자리에 공 크기로 그린 유령 공), 아니면 자리만 알려 주는 큰 원 */
-data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean)
+/** 표시 원 색 */
+private const val YELLOW = 1
+private const val GREEN = 2
+
+/**
+ * 노란 원. solid = 진한 원(공이 도착할 자리에 공 크기로 그린 유령 공), 아니면 자리만 알려 주는 큰 원.
+ * green = 초록 원(게임이 '볼'일 때 초록색으로 띄운다).
+ */
+data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean, val green: Boolean = false)
 
 /** 공 후보: 위치·크기(짧은 지름 기준), 픽셀 수, 확실한 부분 비율, 길쭉함, 공다움 점수 */
 data class Cand(val ball: Ball, val count: Int, val seedFrac: Float, val elong: Float, val score: Float)
@@ -151,7 +158,7 @@ class Detector {
     }
 
     /**
-     * 노란 원(공이 들어올 자리)을 찾는다.
+     * 노란 원(공이 들어올 자리)을 찾는다. 초록 원(볼)도 같은 방법으로 찾아 green으로 표시한다.
      *  - 진한 노란 원(solid): 공이 도착할 자리에 '공 크기 그대로' 그려진 유령 공. 반지름은 진한 부분 넓이로 잰다.
      *  - 반투명한 큰 원(가운데 '4FB' 같은 구종 글자): 자리만 알려 준다.
      * 진한 원이 있으면 그것을, 없으면 가장 큰 원을 돌려준다.
@@ -166,11 +173,14 @@ class Detector {
             for (x in 0 until rw) {
                 val v = px[i++]
                 val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
-                val ok = r > 140 && g > 110 && r - b > 80 && g - b > 60 && abs(r - g) < 70
-                // 2 = 진한 노랑(유령 공의 몸통), 1 = 노란 느낌(반투명 원, 테두리 번짐)
-                val core = ok && r > 200 && g > 160 && b < 100
-                mask[m++] = if (core) 2 else if (ok) 1 else 0
-                if (ok) any = true
+                // 1 = 노란 느낌(반투명 원, 테두리 번짐), 2 = 진한 노랑(유령 공의 몸통)
+                // 5 = 초록 느낌, 6 = 진한 초록. (3 = 이미 본 곳)
+                mask[m++] = when (markerColor(r, g, b)) {
+                    YELLOW -> if (r > 200 && g > 160 && b < 100) 2 else 1
+                    GREEN -> if (g > 170 && g - min(r, b) > 100) 6 else 5
+                    else -> 0
+                }.toByte()
+                if (mask[m - 1].toInt() != 0) any = true
             }
         }
         if (!any) return null
@@ -182,7 +192,11 @@ class Detector {
             if (mask[s].toInt() == 0 || mask[s].toInt() == 3) continue
             var head = 0; var tail = 0
             queue[tail++] = s
-            var cores = if (mask[s].toInt() == 2) 1 else 0
+            // 같은 색끼리만 한 덩어리로 본다
+            val green = mask[s].toInt() >= 5
+            val lo = if (green) 5 else 1
+            val coreV = lo + 1
+            var cores = if (mask[s].toInt() == coreV) 1 else 0
             mask[s] = 3
             var minX = Int.MAX_VALUE; var maxX = -1; var minY = Int.MAX_VALUE; var maxY = -1
             var cnt = 0; var sx = 0L; var sy = 0L
@@ -198,8 +212,8 @@ class Detector {
                     if (nx < 0 || ny < 0 || nx >= rw || ny >= rh) continue
                     val j = ny * rw + nx
                     val mv = mask[j].toInt()
-                    if (mv == 1 || mv == 2) {
-                        if (mv == 2) cores++
+                    if (mv == lo || mv == coreV) {
+                        if (mv == coreV) cores++
                         mask[j] = 3
                         queue[tail++] = j
                     }
@@ -217,14 +231,26 @@ class Detector {
             if (solid) {
                 if (cores > bestSolidN) {
                     bestSolidN = cores
-                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true)
+                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green)
                 }
             } else if (cnt > bestAnyN) {
                 bestAnyN = cnt
-                bestAny = Marker(cx, cy, (bw + bh) / 4f, false)
+                bestAny = Marker(cx, cy, (bw + bh) / 4f, false, green)
             }
         }
         return bestSolid ?: bestAny
+    }
+
+    /**
+     * 표시 원의 색: 노랑(색상 약 30~75도) 또는 초록(약 75~165도, 진한 초록).
+     * 잔디처럼 흐린 초록(채도 0.4 아래)은 초록 원이 아니다.
+     */
+    private fun markerColor(r: Int, g: Int, b: Int): Int {
+        if (r > 140 && g > 110 && r - b > 80 && g - b > 60 && abs(r - g) < 70 && 4 * (r - b) >= 3 * (g - b)) return YELLOW
+        val mn = min(r, b)
+        val c = g - mn
+        if (g > 130 && g >= r && c > 70 && c * 100 >= g * 45 && 4 * abs(b - r) <= 3 * c) return GREEN
+        return 0
     }
 
     /**
@@ -729,6 +755,23 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
 
     /** 처음 대비 지금 공 크기 비율 */
     fun growth(): Double = if (rs.size < 2) 1.0 else rs.last() / max(rs.first(), 0.5)
+
+    /**
+     * 공 반지름이 rr이 되는 시각. 반지름이 minR 이상인 마지막 점들(도착 가까이에서 잰 것)만으로 1/r 직선을 맞춘다.
+     * 그런 점이 3개보다 적거나 커지지 않는 중이면 null. 두 번째 값은 맞춤 오차(상대값 평균).
+     */
+    fun timeAtRadius(rr: Double, minR: Double): Pair<Double, Double>? {
+        var from = ts.size
+        while (from > 0 && rs[from - 1] >= minR) from--
+        if (ts.size - from < 3) return null
+        val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
+        val c = fit(inv, 1, rs.map { it * it }, from)
+        if (c[1] >= 0) return null
+        val t0 = ts.last()
+        var e = 0.0
+        for (i in from until ts.size) e += abs(ev(c, ts[i] - t0) - inv[i]) / inv[i]
+        return (t0 + (1.0 / rr - c[0]) / c[1]) to e / (ts.size - from)
+    }
 
     /**
      * 공 지름이 targetD에 도달하는 시각(다가오는 공).

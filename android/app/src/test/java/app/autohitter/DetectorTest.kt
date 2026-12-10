@@ -375,25 +375,35 @@ class DetectorTest {
         }
     }
 
-    private class GhostRun(val taps: List<TapPlan>, val eng: Engine, val rec: Recorder)
+    /** flights = 공마다 엔진이 잰 '던진 뒤 도착까지 걸린 시간'(초, 0 = 못 잼) */
+    private class GhostRun(val taps: List<TapPlan>, val eng: Engine, val rec: Recorder, val flights: List<Double>)
 
     /**
      * 노란 원(유령 공)이 투구 전에 도착 자리에 뜨고, 공을 던지면 사라지는 장면 3개를 엔진에 넣는다.
      * breakX: 변화구처럼 마지막에 옆으로 휘는 양(px). 공은 처음엔 노란 원에서 그만큼 비껴간 곳을 향해 온다.
+     * green: 이 번호의 공은 볼(초록 원). fake: 원이 떠 있는 동안(던지기 전) 다가오는 공처럼 커지는 하얀 것을 그린다.
+     * after: 공이 지나간 뒤 이 시각(장면 안 시각)부터 0.25초 동안 제자리에서 공처럼 커지다 사라지는 하얀 것을 그린다.
      */
-    private fun runGhostPitches(offset: Double, fps: Double, breakX: Double = 0.0): GhostRun {
+    private fun runGhostPitches(
+        offset: Double, fps: Double, breakX: Double = 0.0,
+        green: Set<Int> = emptySet(), takeBalls: Boolean = false, fake: Boolean = false, after: Double = -1.0,
+    ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
             sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
             useMarker = true, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
+            takeBalls = takeBalls,
         )
         val eng = Engine()
         val rec = Recorder()
         val taps = ArrayList<TapPlan>()
+        val flights = ArrayList<Double>()
         var t = 0.0
+        var lastK = 0
         while (t < GHOST_CYC * GHOST_PITCHES.size) {
             val k = (t / GHOST_CYC).toInt()
+            if (k != lastK) { flights.add(eng.lastFlight); lastK = k }
             val (ax, ay, ar) = GHOST_PITCHES[k]
             val lt = t - k * GHOST_CYC
             val px = IntArray(w * h) { 0xFF302820.toInt() }
@@ -403,7 +413,19 @@ class DetectorTest {
                     if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
                 }
             }
-            if (lt in 0.3..1.0) disk(ax, ay, ar, 0xFF2ABCE0.toInt()) // 노란 원(0xAABBGGRR = R E0, G BC, B 2A)
+            // 노란 원(0xAABBGGRR = R E0, G BC, B 2A), 볼이면 초록 원(R 40, G D0, B 50)
+            if (lt in 0.3..1.0) disk(ax, ay, ar, if (k in green) GREEN_GHOST else 0xFF2ABCE0.toInt())
+            // 던지기 전에 원근으로 커지며 다가오는 하얀 것(투수 몸 등): 원이 떠 있으니 공이 아니다
+            if (fake && lt in 0.35..0.95) {
+                val z = 7.0 - 6.0 * (lt - 0.35) / 0.6
+                val f = (7.0 / z - 1) / 6.0
+                disk(60.0 + 30 * f, 330.0 - 30 * f, 20.0 / z, 0xFFFAFAFA.toInt())
+            }
+            // 친 뒤(쉬는 시간)에 제자리에서 커지다 사라지는 하얀 것(공 뒤의 배경 변화 등)
+            if (after >= 0 && lt in after..(after + 0.25)) {
+                val q = (lt - after) / 0.25
+                disk(240.0, 120.0, 1.0 / (1.0 / 5 - (1.0 / 5 - 1.0 / 8.5) * q), 0xFFFAFAFA.toInt())
+            }
             // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
             val s = (lt - 1.0) / 0.45
             if (s >= 0) {
@@ -421,7 +443,8 @@ class DetectorTest {
             rec.add(px, w, 0, 0, w, h, t, eng, plan)
             t += 1 / fps
         }
-        return GhostRun(taps, eng, rec)
+        flights.add(eng.lastFlight)
+        return GhostRun(taps, eng, rec, flights)
     }
 
     /**
@@ -479,8 +502,114 @@ class DetectorTest {
         }
     }
 
+    /** 볼 거르기: 초록 원이 뜬 공은 치지 않는다(끄면 친다). */
+    @Test
+    fun engineSkipsGreenBalls() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.0, fps, green = setOf(1), takeBalls = true).taps
+            assertEquals("fps=$fps taps=$taps", 2, taps.size)
+            assertEquals(0 * GHOST_CYC + 1.45, taps[0].at, 0.02)
+            assertEquals(2 * GHOST_CYC + 1.45, taps[1].at, 0.02)
+            val all = runGhostPitches(0.0, fps, green = setOf(1), takeBalls = false).taps
+            assertEquals("fps=$fps 볼 거르기 끔 taps=$all", 3, all.size)
+            assertEquals(1 * GHOST_CYC + 1.45, all[1].at, 0.02)
+        }
+    }
+
+    /** 초록 원은 초록으로, 노란 원은 노랑으로 찾고, 흐린 초록(잔디)은 원으로 보지 않는다. */
+    @Test
+    fun findsGreenMarkerButNotGrass() {
+        val w = 200; val h = 200
+        fun scene(vararg disks: Triple<Double, Double, Pair<Double, Int>>): IntArray {
+            val px = IntArray(w * h) { 0xFF302820.toInt() }
+            for ((cx, cy, rc) in disks) {
+                val (r, c) = rc
+                for (y in 0 until h) for (x in 0 until w) if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
+            }
+            return px
+        }
+        val grass = rgba(117, 150, 93)
+        val brightGrass = rgba(162, 190, 142)
+        assertNull(Detector().findMarkers(scene(Triple(100.0, 140.0, 30.0 to grass), Triple(50.0, 50.0, 20.0 to brightGrass)), w, 0, 0, w, h, 6f, 200f))
+        val g = Detector().findMarkers(scene(Triple(100.0, 140.0, 30.0 to grass), Triple(60.0, 60.0, 20.0 to GREEN_GHOST)), w, 0, 0, w, h, 6f, 200f)
+        assertNotNull(g)
+        assertTrue(g!!.green && g.solid)
+        assertEquals(60.0, g.x.toDouble(), 1.5)
+        assertEquals(20.0, g.r.toDouble(), 2.0)
+        // 반투명한 큰 초록 원(어두운 배경에 85%)도 초록으로
+        val tg = Detector().findMarkers(scene(Triple(100.0, 100.0, 60.0 to rgba(56, 176, 60))), w, 0, 0, w, h, 6f, 200f)
+        assertTrue(tg != null && tg.green)
+        val y = Detector().findMarkers(scene(Triple(140.0, 60.0, 20.0 to 0xFF2ABCE0.toInt())), w, 0, 0, w, h, 6f, 200f)
+        assertTrue(y != null && !y.green && y.solid)
+    }
+
+    /**
+     * 원(노란/초록)이 떠 있는 동안은 공을 던지기 전이다. 그때 다가오는 공처럼 커지는 것이 있어도 치지 않고,
+     * 원이 사라진 뒤 진짜 공은 제때 친다(낮은 코스는 원이 투수 몸에 겹쳐 떠서 이런 착각이 생기기 쉽다).
+     */
+    @Test
+    fun engineWaitsForReleaseWhileMarkerShown() {
+        for (fps in listOf(30.0, 60.0)) for (off in listOf(0.0, 0.15)) {
+            val taps = runGhostPitches(off, fps, fake = true).taps
+            assertEquals("fps=$fps off=$off taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) assertEquals("fps=$fps off=$off pitch $i", i * GHOST_CYC + 1.45 - off, tp.at, 0.03)
+        }
+    }
+
+    /**
+     * 친 뒤 쉬는 시간 동안 공처럼 커지다 사라진 것은 지난 공의 흔적이다.
+     * 쉬는 시간이 끝난 뒤에 그 오래된 궤적으로 치면 안 된다(진짜 공은 그대로 다 친다).
+     */
+    @Test
+    fun engineIgnoresStaleTrackAfterCooldown() {
+        for (fps in listOf(30.0, 60.0)) for (a in listOf(1.55, 1.6, 1.65, 1.7, 1.75, 1.8)) {
+            val taps = runGhostPitches(0.15, fps, after = a).taps
+            assertEquals("fps=$fps after=$a taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) assertEquals("fps=$fps after=$a pitch $i", i * GHOST_CYC + 1.30, tp.at, 0.03)
+        }
+    }
+
+    /** 구속: 진한 원이 사라진 순간(공을 던짐)부터 실제로 도착할 때까지 걸린 시간(0.45초)을 공마다 잰다. */
+    @Test
+    fun engineMeasuresFlightTime() {
+        for (fps in listOf(30.0, 60.0)) {
+            val run = runGhostPitches(0.15, fps)
+            assertEquals("fps=$fps", GHOST_PITCHES.size, run.flights.size)
+            for ((i, f) in run.flights.withIndex()) assertEquals("fps=$fps pitch $i", 0.45, f, 0.03)
+            assertEquals("fps=$fps", GHOST_PITCHES.size, run.eng.speeds.size)
+            assertTrue(run.eng.speedInfo, run.eng.speedInfo.contains("km/h"))
+        }
+    }
+
+    /** 구속별 보정: 빠른 공과 느린 공 사이의 차이만 배우고(전체 평균은 그대로), 엉뚱한 기록 하나에 흔들리지 않는다. */
+    @Test
+    fun speedMapLearnsSpeedDifferenceOnly() {
+        val m = SpeedMap()
+        // 느린 공(비행 시간이 길수록)일수록 예측보다 늦게 온다: 예측 - 실제 = 20ms(공통) - 0.1 × (비행 시간 - 0.5)
+        val fl = listOf(0.40, 0.42, 0.45, 0.47, 0.50, 0.52, 0.55, 0.58, 0.60, 0.43, 0.48, 0.56)
+        for ((i, f) in fl.withIndex()) {
+            if (i < SpeedMap.MIN_N) assertEquals("공이 모자라면 보정 안 함", 0.0, m.corr(0.6), 1e-12)
+            m.add(f, 0.02 - 0.1 * (f - 0.5) + (if (i % 2 == 0) 0.002 else -0.002))
+        }
+        val mean = fl.average()
+        assertTrue("느린 공은 늦게(${m.corr(0.6)})", m.corr(0.6) < -0.004)
+        assertTrue("빠른 공은 일찍(${m.corr(0.4)})", m.corr(0.4) > 0.004)
+        assertEquals("평균 구속은 그대로(사용자가 맞춘 타이밍)", 0.0, m.corr(mean), 0.001)
+        val before = m.corr(0.6)
+        m.add(0.5, 0.09) // 잘못 잰 기록
+        assertEquals(before, m.corr(0.6), 0.002)
+        val m2 = SpeedMap(); m2.decode(m.encode())
+        assertEquals(m.corr(0.6), m2.corr(0.6), 1e-4)
+        // 구속이 다 같으면 기울기를 모르니 보정하지 않는다
+        val same = SpeedMap()
+        repeat(12) { same.add(0.45, 0.01 * (it % 3)) }
+        assertEquals(0.0, same.corr(0.6), 1e-12)
+    }
+
     companion object {
         const val GHOST_CYC = 2.0
+        /** 초록 원(볼) 색: 0xAABBGGRR = R 40, G D0, B 50 */
+        val GREEN_GHOST = 0xFF50D040.toInt()
         // (도착 x, 도착 y, 도착 반지름): 반지름이 코스마다 다르다
         val GHOST_PITCHES = listOf(Triple(110.0, 260.0, 26.0), Triple(200.0, 300.0, 18.0), Triple(150.0, 230.0, 22.0))
     }
