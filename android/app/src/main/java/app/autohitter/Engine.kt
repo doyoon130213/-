@@ -16,7 +16,9 @@ data class Zone(val l: Float, val t: Float, val r: Float, val b: Float)
 
 /** 공이 존을 지나는지 판정. 볼이면 어느 쪽으로 빠졌는지. */
 enum class Call(val label: String) {
-    STRIKE("스트라이크"), LOW("낮은 볼"), HIGH("높은 볼"), LEFT("왼쪽 볼"), RIGHT("오른쪽 볼");
+    STRIKE("스트라이크"), LOW("낮은 볼"), HIGH("높은 볼"), LEFT("왼쪽 볼"), RIGHT("오른쪽 볼"),
+    /** 초록 원이 볼이라고 알려 줬지만 어느 쪽으로 빠지는지는 모를 때 */
+    BALL("볼");
 
     companion object {
         /**
@@ -46,6 +48,7 @@ data class EngineCfg(
     val skipBall: Boolean = false,  // 존을 벗어나는 공(볼)은 안 친다
     val skipLow: Boolean = false,   // 존 아래로 빠지는 공(낮은 볼)은 안 친다
     val zoneMargin: Float = 0f,     // 존 여유(px). +면 존을 넓게, −면 좁게 본다.
+    val colorCall: Boolean = true,  // 원 색으로 판정한다: 노란 원 = 스트라이크, 초록 원 = 볼
 )
 
 /**
@@ -169,8 +172,22 @@ class Engine {
     var planDbg: String = ""; private set                       // 이번 프레임의 계산 값(문제 찾기용)
     @Volatile var lastDbg: String = ""; private set             // 마지막으로 치거나 거른 공의 계산 값(기록용)
 
+    // 감지 영역 자동 인식: 다가오며 커진 공이 지나간 자리를 공마다 한 줄로 모은다(프레임 좌표).
+    // [왼, 위, 오른, 아래, 처음 x, 처음 y, 끝 x, 끝 y]
+    val flights = ArrayList<DoubleArray>()
+    @Volatile var flightCount = 0; private set
+    @Volatile var logFlights = false; private set
+    private var fl: DoubleArray? = null     // 지금 날아오는 공
+    private var flTs = 0.0
+    private var flN = 0
+    private var flGrow = 1.0
+
+    fun startFlights() { flights.clear(); flightCount = 0; fl = null; logFlights = true }
+    fun stopFlights() { logFlights = false; fl = null }
+
     fun reset() {
         det.reset()
+        fl = null
         tracks.clear()
         best = null
         lastTs = 0.0
@@ -209,6 +226,7 @@ class Engine {
         val fresh = cur != null && cur.lastT() == ts
         seen = fresh
         lastBall = if (fresh) cur!!.last() else null
+        if (logFlights) logFlight(if (fresh) cur else null, ts, target, c.unit.toDouble())
 
         if (cur == null) return null
         val plan = if (c.sizeMode) planApproach(cur, g, h, c) else plan2D(cur, target, c)
@@ -231,7 +249,7 @@ class Engine {
         val call = callOf(plan, c)
         if (call != null && ((c.skipBall && call != Call.STRIKE) || (c.skipLow && call == Call.LOW))) {
             takes++
-            lastCall = "${call.label} · 안 침 (${plan.where})"
+            lastCall = "${call.label} · 안 침 ($callBy)"
             pitchInfo += " · ${call.label} → 안 침"
             lastHow = plan.why + "·" + call.label
             lastDbg = planDbg
@@ -244,10 +262,10 @@ class Engine {
             return null
         }
         if (call != null) {
-            lastCall = "${call.label} · 침 (${plan.where})"
+            lastCall = "${call.label} · 침 ($callBy)"
             pitchInfo += " · ${call.label}"
-        } else if (c.zone != null && (c.skipBall || c.skipLow)) {
-            lastCall = "도착 자리를 몰라 그냥 침"
+        } else if ((c.zone != null || c.colorCall) && (c.skipBall || c.skipLow)) {
+            lastCall = "원도 도착 자리도 몰라 그냥 침"
         }
 
         val tm = target
@@ -267,13 +285,49 @@ class Engine {
         return TapPlan(max(at, now), hx, hy, plan.why)
     }
 
+    /**
+     * 감지 영역 자동 인식용: 다가오며 커지는(공으로 믿는) 궤적이 지나간 자리를 공마다 모은다.
+     * 공이 사라지고 0.5초가 지나면 한 개로 끝맺는다. 짧거나 거의 안 움직였거나 별로 안 커진 것은 버린다.
+     * 공이 날아오는 동안 보인 노랑·초록 원 자리도 함께 넣는다.
+     */
+    private fun logFlight(cur: Tracker?, ts: Double, mk: Marker?, unit: Double) {
+        val f = fl
+        if (cur != null && cur.growth() >= MIN_PLAN_GROWTH) {
+            val b = cur.last() ?: return
+            val e: DoubleArray
+            if (f == null) {
+                e = cur.extent() ?: return
+                fl = e; flN = cur.size; flGrow = cur.growth()
+            } else {
+                e = f
+                e[0] = min(e[0], (b.x - b.r).toDouble()); e[1] = min(e[1], (b.y - b.r).toDouble())
+                e[2] = max(e[2], (b.x + b.r).toDouble()); e[3] = max(e[3], (b.y + b.r).toDouble())
+                e[6] = b.x.toDouble(); e[7] = b.y.toDouble()
+                flN++; flGrow = max(flGrow, cur.growth())
+            }
+            flTs = ts
+            if (mk != null) {
+                e[0] = min(e[0], (mk.x - mk.r).toDouble()); e[1] = min(e[1], (mk.y - mk.r).toDouble())
+                e[2] = max(e[2], (mk.x + mk.r).toDouble()); e[3] = max(e[3], (mk.y + mk.r).toDouble())
+            }
+            return
+        }
+        if (f != null && ts - flTs > 0.5) {
+            if (flN >= 8 && hypot(f[6] - f[4], f[7] - f[5]) > unit * 0.12 && flGrow >= 2.0) {
+                flights.add(f)
+                flightCount = flights.size
+            }
+            fl = null
+        }
+    }
+
     /** 노란 원을 찾아, 0.2초 넘게 같은 자리·크기로 있으면 목표로 기억한다. */
     private fun watchMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, c: EngineCfg) {
-        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat())
+        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat(), maxGreen = c.unit * 0.3f, greenToo = c.colorCall)
         rawMarker = raw
         if (raw == null) { mkCand = null; return }
         val first = mkCand
-        val same = first != null && first.solid == raw.solid &&
+        val same = first != null && first.solid == raw.solid && first.green == raw.green &&
             hypot(raw.x - first.x, raw.y - first.y) < max(2f, raw.r * 0.06f) &&
             abs(raw.r - first.r) < first.r * 0.08f
         if (!same) { mkCand = raw; mkCandTs = ts; return }
@@ -282,6 +336,8 @@ class Engine {
             // 노란 원은 공 크기쯤이라서, 배운 도착 크기(없으면 기본값)의 절반보다 작을 수 없다.
             val expect = sizes.at(raw.x / c.unit.toDouble(), raw.y / c.unit.toDouble())?.times(c.unit) ?: (c.targetD / 2.0)
             if (raw.r < expect * 0.5) return
+            // 초록은 화면 속 다른 초록과 헷갈리지 않게 공 크기쯤인 것만 믿는다(위에서 보는 노란 원은 그대로 둔다).
+            if (raw.green && raw.r > expect * 2.2) return
             ghost = raw
             ghostTs = ts
         } else {
@@ -301,13 +357,33 @@ class Engine {
         val bend: Double = 0.0,
     )
 
-    /** 볼 판정. 존이 없거나, 볼을 거르지 않거나, 공이 어디로 올지 모르면 null. */
+    /**
+     * 볼 판정. 거르지 않으면 null.
+     *  - 원 색으로 판정(기본): 노란 원 = 스트라이크, 초록 원 = 볼. 존이 있으면 초록 원이 어느 쪽으로 빠지는지도 본다(낮은 볼만 거를 때).
+     *  - 원을 못 봤거나 색 판정을 껐으면: 존이 있고 공이 어디로 올지 알 때 존과 비교한다.
+     * 무엇으로 판정했는지는 callBy에 남긴다.
+     */
     private fun callOf(plan: Plan, c: EngineCfg): Call? {
-        val z = c.zone ?: return null
+        callBy = ""
         if (!c.skipBall && !c.skipLow) return null
-        val a = plan.arr ?: return null
+        val a = plan.arr
+        val z = c.zone
+        val tm = target
+        if (c.colorCall && tm != null) {
+            if (!tm.green) { callBy = "노란 원"; return Call.STRIKE }
+            callBy = "초록 원"
+            if (z != null && a != null) {
+                val j = Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
+                if (j != Call.STRIKE) return j
+            }
+            return Call.BALL
+        }
+        z ?: return null
+        a ?: return null
+        callBy = plan.where
         return Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
     }
+    private var callBy = ""
 
     /**
      * 다가오는 공이 '도착'하는 시각.

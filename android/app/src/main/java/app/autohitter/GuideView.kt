@@ -136,7 +136,8 @@ class GuideView(private val svc: CaptureService) : View(svc) {
             ZONE -> "스트라이크 존(흰 네모)을 그대로 따라 그리세요"
             HIT -> "공을 칠 곳(탭할 곳)을 누르세요"
             COLOR -> "화면에 보이는 공을 누르세요"
-            LEARN -> "공이 한 번 날아오게 해 주세요 (찾는 중…)"
+            LEARN -> if (svc.regionLearning) "공이 두세 번 날아오게 해 주세요 (감지 영역 찾는 중 ${minOf(svc.flightCount, RegionFit.NEED)}/${RegionFit.NEED})"
+                else "공이 한 번 날아오게 해 주세요 (공 찾는 중…)"
             else -> if (System.nanoTime() < svc.noticeUntilNs) svc.notice else null
         }
         if (msg != null) {

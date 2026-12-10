@@ -79,7 +79,10 @@ class CaptureService : Service() {
     @Volatile var notice: String? = null; private set    // 잠깐 보여 줄 안내
     @Volatile var noticeUntilNs = 0L; private set
     @Volatile var learning = false; private set          // 공 자동 인식 중
+    @Volatile var regionLearning = false; private set    // 감지 영역 자동 인식 중(공은 이미 알아낸 뒤)
+    val flightCount get() = engine.flightCount           // 영역을 찾으려고 지켜본 공의 수
     private var learnUntil = 0.0
+    private var regionUntil = 0.0
     @Volatile private var learnStart = false
     private val learnDet = Detector()
     private var learner = BallLearner(80.0)
@@ -222,14 +225,16 @@ class CaptureService : Service() {
         val h = img.height
         val stride: Int
         val ts: Double
-        val reg = frameRegion(w, h)
+        // 자동 인식 중에는 공이 어디로 날아올지 모르니 화면 전체를 본다.
+        val scanAll = learnStart || learning || regionLearning
+        val reg = if (scanAll) intArrayOf(0, 0, w, h) else frameRegion(w, h)
         try {
             val pl = img.planes[0]
             stride = pl.rowStride / pl.pixelStride
             val ib = pl.buffer.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
             val n = ib.remaining()
             if (px.size < n) px = IntArray(n)
-            if (pickAt != null || !cfg.hasRegion()) {
+            if (pickAt != null || scanAll || !cfg.hasRegion()) {
                 ib.get(px, 0, n)
             } else {
                 // 감지 영역 줄만 복사한다(전체를 복사하는 것보다 훨씬 빨라서 초당 처리 장수가 늘어난다).
@@ -284,11 +289,15 @@ class CaptureService : Service() {
             learning = true
         }
         val ec = engineCfg(s, w, h, learning)
-        val plan = engine.frame(px, stride, rx, ry, rw, rh, ts, System.nanoTime() / 1e9, ec, active && !learning)
+        val plan = engine.frame(px, stride, rx, ry, rw, rh, ts, System.nanoTime() / 1e9, ec, active && !learning && !regionLearning)
         rec.add(px, stride, rx, ry, rw, rh, ts, engine, plan)
         lastBall = engine.lastBall?.let { Ball(it.x / s, it.y / s, it.r / s) }
         if (learning) {
             learn(stride, w, h, ts, s, rx, ry, rw, rh)
+            return
+        }
+        if (regionLearning) {
+            learnRegion(w, h, ts, s)
             return
         }
         if (plan == null) return
@@ -331,7 +340,7 @@ class CaptureService : Service() {
             offset = c.offset / 1000.0, cooldown = c.cooldown / 1000.0,
             unit = unit,
             zone = if (c.hasZone()) Zone(c.zoneL * s, c.zoneT * s, c.zoneR * s, c.zoneB * s) else null,
-            skipBall = c.skipBall, skipLow = c.skipLow, zoneMargin = c.zoneMargin * s,
+            skipBall = c.skipBall, skipLow = c.skipLow, zoneMargin = c.zoneMargin * s, colorCall = c.colorCall,
         )
     }
 
@@ -348,14 +357,12 @@ class CaptureService : Service() {
             cfg.moveOnly = true
             cfg.ballSet = true
             cfg.save()
-            say("흰 공을 찾았어요! (${engine.pitchInfo})", 4000)
-            resetTrack = true
-            main.post { setEdit(GuideView.NONE); panel?.show() }
+            beginRegion(ts)
             return
         }
         if (ts > learnUntil) {
             learning = false
-            say("공을 못 찾았어요. '감지 영역'에 공이 날아오는 길이 다 들어가게 그려 보세요", 5000)
+            say("공을 못 찾았어요. 공이 화면에 크게 보이게 한 번 더 해 보세요", 5000)
             main.post { setEdit(GuideView.NONE); panel?.show() }
             return
         }
@@ -373,8 +380,40 @@ class CaptureService : Service() {
         cfg.tol = 40
         cfg.ballSet = true
         cfg.save()
-        say("공 색을 찾았어요!", 4000)
+        beginRegion(ts)
+    }
+
+    /** 공을 알았으니 이어서 감지 영역을 찾는다: 공이 두어 번 날아오는 동안 지나간 자리를 모은다. */
+    private fun beginRegion(ts: Double) {
+        learning = false
+        regionLearning = true
+        regionUntil = ts + 60.0
+        engine.startFlights()
         resetTrack = true
+        say("공을 찾았어요! 이어서 감지 영역을 찾을게요. 공이 두세 번 더 날아오게 해 주세요", 6000)
+    }
+
+    /** 모아 둔 공들이 지나간 자리로 감지 영역을 정한다. */
+    private fun learnRegion(w: Int, h: Int, ts: Double, s: Float) {
+        if (ts > regionUntil) {
+            regionLearning = false
+            engine.stopFlights()
+            say("감지 영역은 못 찾았어요. 공이 날아오는 길이 다 보이게 해서 다시 하거나, '감지 영역'을 직접 그려 주세요", 6000)
+            main.post { setEdit(GuideView.NONE); panel?.show() }
+            return
+        }
+        val box = RegionFit.fit(engine.flights, min(w, h).toDouble(), w.toDouble(), h.toDouble()) ?: return
+        val c = cfg
+        c.regL = (box[0] / s).toInt().coerceIn(0, screenW - 1)
+        c.regT = (box[1] / s).toInt().coerceIn(0, screenH - 1)
+        c.regR = (box[2] / s).toInt().coerceIn(c.regL + 1, screenW)
+        c.regB = (box[3] / s).toInt().coerceIn(c.regT + 1, screenH)
+        c.save()
+        regionLearning = false
+        engine.stopFlights()
+        resetTrack = true
+        say("감지 영역을 찾았어요!", 4000)
+        onRegionChanged()
         main.post { setEdit(GuideView.NONE); panel?.show() }
     }
 
@@ -387,6 +426,8 @@ class CaptureService : Service() {
     fun cancelLearn() {
         learnStart = false
         learning = false
+        regionLearning = false
+        engine.stopFlights()
         setEdit(GuideView.NONE)
     }
 

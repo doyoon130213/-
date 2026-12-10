@@ -36,7 +36,9 @@ object RecordSheet {
         val pCand = stroke(0xFF9AA4AE.toInt(), 1.5f)
         val pBall = stroke(0xFF3DFF7A.toInt(), 3f)
         val pRaw = stroke(0xFFFFE033.toInt(), 2.5f)
+        val pRawG = stroke(0xFF7CFF4D.toInt(), 2.5f)
         val pTgt = stroke(0xFFFF9A2E.toInt(), 2.5f)
+        val pTgtG = stroke(0xFF2EFF6A.toInt(), 2.5f) // 초록 원(볼)
         val pTap = stroke(0xFFFF3B3B.toInt(), 6f)
         val pZone = stroke(0xFFC04DFF.toInt(), 2f)
         val pPath = stroke(0xFF36D7FF.toInt(), 2.5f)
@@ -59,10 +61,11 @@ object RecordSheet {
             c.clipRect(x0, y0, x0 + pl.tw, y0 + pl.th)
             s.zone?.let { z -> c.drawRect(pl.sx(i, s, z.l), pl.sy(i, s, z.t), pl.sx(i, s, z.r), pl.sy(i, s, z.b), pZone) }
             for (b in s.cands) c.drawCircle(pl.sx(i, s, b.x), pl.sy(i, s, b.y), pl.sr(s, b.r) + 3, pCand)
-            s.raw?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r), pRaw) }
+            s.raw?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r), if (it.green) pRawG else pRaw) }
             s.target?.let {
                 val x = pl.sx(i, s, it.x); val y = pl.sy(i, s, it.y); val d = 10f
-                c.drawLine(x - d, y, x + d, y, pTgt); c.drawLine(x, y - d, x, y + d, pTgt)
+                val pt = if (it.green) pTgtG else pTgt
+                c.drawLine(x - d, y, x + d, y, pt); c.drawLine(x, y - d, x, y + d, pt)
             }
             s.path?.let { p ->
                 for (k in 0 until p.size / 2 - 1) {

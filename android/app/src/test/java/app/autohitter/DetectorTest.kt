@@ -384,16 +384,17 @@ class DetectorTest {
     private fun runGhostPitches(
         offset: Double, fps: Double, breakX: Double = 0.0,
         zone: Zone? = null, skipBall: Boolean = false, skipLow: Boolean = false, useMarker: Boolean = true,
-        dropY: Double = 0.0,
+        dropY: Double = 0.0, colors: List<Int>? = null, colorCall: Boolean = true, logFlights: Boolean = false,
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
             sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
             useMarker = useMarker, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
-            zone = zone, skipBall = skipBall, skipLow = skipLow,
+            zone = zone, skipBall = skipBall, skipLow = skipLow, colorCall = colorCall,
         )
         val eng = Engine()
+        if (logFlights) eng.startFlights()
         val rec = Recorder()
         val taps = ArrayList<TapPlan>()
         var t = 0.0
@@ -408,7 +409,7 @@ class DetectorTest {
                     if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
                 }
             }
-            if (lt in 0.3..1.0) disk(ax, ay, ar, 0xFF2ABCE0.toInt()) // 노란 원(0xAABBGGRR = R E0, G BC, B 2A)
+            if (lt in 0.3..1.0) disk(ax, ay, ar, colors?.get(k) ?: YELLOW) // 노란 원(0xAABBGGRR = R E0, G BC, B 2A)
             // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
             val s = (lt - 1.0) / 0.45
             if (s >= 0) {
@@ -505,13 +506,13 @@ class DetectorTest {
     fun skipsLowBall() {
         for (fps in listOf(30.0, 60.0)) {
             // 1번째 (110, 260) 스트라이크, 2번째 (200, 300) 낮은 볼, 3번째 (150, 230) 스트라이크
-            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true)
+            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true, colorCall = false)
             assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
             assertEquals(0 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
             assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
             assertEquals(1, r.eng.takes)
             // 옆으로 빠진 공(1번째, 존 왼쪽)은 낮은 볼이 아니라서 친다
-            val side = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipLow = true)
+            val side = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipLow = true, colorCall = false)
             assertEquals("fps=$fps", 3, side.taps.size)
             assertEquals(0, side.eng.takes)
         }
@@ -521,13 +522,13 @@ class DetectorTest {
     @Test
     fun skipsBallOutsideZone() {
         for (fps in listOf(30.0, 60.0)) {
-            val r = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipBall = true)
+            val r = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipBall = true, colorCall = false)
             assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
             assertEquals(1 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
             assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
             assertEquals(1, r.eng.takes)
             assertTrue(r.eng.lastCall, r.eng.lastCall.isNotEmpty())
-            val noZone = runGhostPitches(0.15, fps, skipBall = true)
+            val noZone = runGhostPitches(0.15, fps, skipBall = true, colorCall = false)
             assertEquals(3, noZone.taps.size)
         }
     }
@@ -539,7 +540,7 @@ class DetectorTest {
     @Test
     fun skipsDroppingBallByMarker() {
         for (fps in listOf(30.0, 60.0)) {
-            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true, dropY = 60.0)
+            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true, dropY = 60.0, colorCall = false)
             assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
             assertEquals(1, r.eng.takes)
         }
@@ -702,8 +703,134 @@ class DetectorTest {
         }
     }
 
+    // ---------- 노란 원 = 스트라이크, 초록 원 = 볼 (1.10) ----------
+
+    private fun markerFrame(draw: (disk: (Double, Double, Double, Int) -> Unit, rect: (Int, Int, Int, Int, Int) -> Unit) -> Unit): IntArray {
+        val w = 300; val h = 400
+        val px = IntArray(w * h) { 0xFF302820.toInt() }
+        val disk = { cx: Double, cy: Double, r: Double, c: Int ->
+            for (y in (cy - r).toInt()..(cy + r).toInt()) for (x in (cx - r).toInt()..(cx + r).toInt()) {
+                if (x in 0 until w && y in 0 until h && (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
+            }
+        }
+        val rect = { l: Int, t: Int, r: Int, b: Int, c: Int ->
+            for (y in t until b) for (x in l until r) if (x in 0 until w && y in 0 until h) px[y * w + x] = c
+        }
+        draw(disk, rect)
+        return px
+    }
+
+    private fun markerOf(px: IntArray): Marker? = Detector().findMarkers(px, 300, 0, 0, 300, 400, 4f, 400f, maxGreen = 120f)
+
+    @Test
+    fun findsYellowAndGreenMarkers() {
+        val y = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, YELLOW) })
+        assertNotNull(y); assertTrue(!y!!.green); assertTrue(y.solid)
+        assertEquals(24.0, y.r.toDouble(), 2.0)
+        val g = markerOf(markerFrame { disk, _ -> disk(120.0, 200.0, 24.0, GREEN) })
+        assertNotNull(g); assertTrue(g!!.green); assertTrue(g.solid)
+        assertEquals(120.0, g.x.toDouble(), 1.0); assertEquals(200.0, g.y.toDouble(), 1.0)
+        assertEquals(24.0, g.r.toDouble(), 2.0)
+        // 잔디 같은 어두운 초록, 큰 네모, 영역 가장자리에 걸친 초록, 아주 큰 초록은 원으로 보지 않는다
+        assertNull(markerOf(markerFrame { _, rect -> rect(0, 0, 300, 400, 0xFF3C8232.toInt()) }))
+        assertNull(markerOf(markerFrame { _, rect -> rect(100, 150, 190, 240, GREEN) }))
+        assertNull(markerOf(markerFrame { disk, _ -> disk(10.0, 200.0, 24.0, GREEN) }))
+        assertNull(markerOf(markerFrame { disk, _ -> disk(150.0, 200.0, 150.0, GREEN) }))
+        // 노란 원과 초록 원이 함께 보이면 더 큰(진한 부분이 넓은) 쪽
+        val both = markerOf(markerFrame { disk, _ -> disk(80.0, 100.0, 14.0, YELLOW); disk(200.0, 300.0, 26.0, GREEN) })
+        assertTrue(both!!.green)
+    }
+
+    /** 초록 원(2번째 공)은 볼이라서 존을 안 그려도 안 친다. 노란 원은 스트라이크라서 친다. */
+    @Test
+    fun skipsGreenCircleBall() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, skipBall = true, colors = listOf(YELLOW, GREEN, YELLOW))
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(0 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
+            assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
+            assertEquals(1, r.eng.takes)
+            // 마지막 공(초록)이면 '볼 · 안 침 (초록 원)'이 남는다
+            val last = runGhostPitches(0.15, fps, skipBall = true, colors = listOf(YELLOW, YELLOW, GREEN))
+            assertEquals(2, last.taps.size)
+            assertTrue(last.eng.lastCall, last.eng.lastCall.contains("볼") && last.eng.lastCall.contains("초록") && last.eng.lastCall.contains("안 침"))
+            // 안 거르면(볼은 안 치기 끔) 초록 원도 친다: 초록 원도 도착 자리와 크기를 알려 준다
+            val all = runGhostPitches(0.15, fps, colors = listOf(YELLOW, GREEN, YELLOW))
+            assertEquals("fps=$fps taps=${all.taps}", 3, all.taps.size)
+            assertEquals(GHOST_PITCHES[1].first, all.taps[1].x.toDouble(), 2.0)
+            assertEquals(GHOST_PITCHES[1].second, all.taps[1].y.toDouble(), 2.0)
+            // 색 판정을 끄면 초록 원은 원으로 보지 않는다(존도 없으니 판정 불가 → 친다)
+            val off = runGhostPitches(0.15, fps, skipBall = true, colorCall = false, colors = listOf(YELLOW, GREEN, YELLOW))
+            assertEquals("fps=$fps taps=${off.taps}", 3, off.taps.size)
+            assertEquals(0, off.eng.takes)
+        }
+    }
+
+    /** 원 색이 우선: 존 밖으로 보여도 노란 원(스트라이크)이면 친다. 초록 원이면 존 안이어도 안 친다. */
+    @Test
+    fun colorBeatsZone() {
+        for (fps in listOf(30.0, 60.0)) {
+            // 존은 1번째 공(110, 260)을 벗어난 모양. 그래도 노란 원이라 친다.
+            val y = runGhostPitches(0.15, fps, zone = Zone(140f, 180f, 260f, 320f), skipBall = true, colors = listOf(YELLOW, YELLOW, YELLOW))
+            assertEquals("fps=$fps taps=${y.taps}", 3, y.taps.size)
+            assertEquals(0, y.eng.takes)
+            // 3번째 공(150, 230)은 존 안. 그래도 초록 원이라 안 친다.
+            val g = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipBall = true, colors = listOf(YELLOW, YELLOW, GREEN))
+            assertEquals("fps=$fps taps=${g.taps}", 2, g.taps.size)
+            assertEquals(1, g.eng.takes)
+        }
+    }
+
+    /** 낮은 볼만 거를 때: 초록 원이어도 존 아래로 빠질 때만 안 친다(존이 있어야 어느 쪽인지 안다). */
+    @Test
+    fun skipsOnlyLowAmongGreenCircles() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, zone = Zone(90f, 180f, 210f, 270f), skipLow = true, colors = listOf(GREEN, GREEN, GREEN))
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(1, r.eng.takes)
+            assertEquals(0 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
+            assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
+        }
+    }
+
+    // ---------- 감지 영역 자동 인식 (1.10) ----------
+
+    @Test
+    fun regionFitJoinsFlightsAndRejectsStray() {
+        val u = 300.0
+        // 투수 손(150, 120)에서 (110, 260), (200, 300)으로 날아온 공 두 개
+        val a = doubleArrayOf(95.0, 118.0, 140.0, 290.0, 150.0, 125.0, 115.0, 262.0)
+        val b = doubleArrayOf(145.0, 118.0, 220.0, 320.0, 150.0, 122.0, 200.0, 300.0)
+        assertNull(RegionFit.fit(listOf(a), u, 300.0, 400.0)) // 하나로는 모자란다
+        val box = RegionFit.fit(listOf(a, b), u, 300.0, 400.0)!!
+        assertTrue(box.toList().toString(), box[0] <= 95 && box[1] <= 118 && box[2] >= 220 && box[3] >= 320)
+        assertTrue(box.toList().toString(), box[0] >= 0 && box[2] <= 300 && box[3] <= 400)
+        // 엉뚱한 곳에서 출발한 물체(예: 화면 구석)는 영역을 넓히지 않는다
+        val stray = doubleArrayOf(5.0, 5.0, 60.0, 90.0, 10.0, 10.0, 50.0, 80.0)
+        val box2 = RegionFit.fit(listOf(a, stray, b), u, 300.0, 400.0)!!
+        assertEquals(box.toList(), box2.toList())
+        // 출발점이 제각각이면 못 정한다
+        assertNull(RegionFit.fit(listOf(a, stray), u, 300.0, 400.0))
+    }
+
+    /** 공이 날아오는 장면을 보고 감지 영역을 정한다: 투수 손부터 세 도착 자리까지 들어가야 한다. */
+    @Test
+    fun learnsRegionFromPitches() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, logFlights = true)
+            assertTrue("fps=$fps flights=${r.eng.flights.size}", r.eng.flights.size >= 2)
+            val box = RegionFit.fit(r.eng.flights, 300.0, 300.0, 400.0)
+            assertNotNull("fps=$fps", box)
+            box!!
+            // 손(150, 120)과 도착 자리(110, 260, 반지름 26) (200, 300, 18)가 들어간다
+            assertTrue("fps=$fps ${box.toList()}", box[0] <= 110 - 26 && box[2] >= 200 + 18 && box[1] <= 120 && box[3] >= 300)
+        }
+    }
+
     companion object {
         const val GHOST_CYC = 2.0
+        val YELLOW = 0xFF2ABCE0.toInt()
+        val GREEN = 0xFF48D840.toInt() // R 40, G D8, B 48
         // (도착 x, 도착 y, 도착 반지름): 반지름이 코스마다 다르다
         val GHOST_PITCHES = listOf(Triple(110.0, 260.0, 26.0), Triple(200.0, 300.0, 18.0), Triple(150.0, 230.0, 22.0))
     }

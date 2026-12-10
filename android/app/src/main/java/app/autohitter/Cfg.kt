@@ -47,6 +47,7 @@ class Cfg(ctx: Context) {
     @Volatile var skipBall = sp.getBoolean("skipBall", false)  // 볼(존 밖)은 안 치기
     @Volatile var skipLow = sp.getBoolean("skipLow", false)    // 낮은 볼(존 아래)은 안 치기
     @Volatile var zoneMargin = sp.getInt("zoneMargin", 0)      // 존 여유(px, +면 넓게)
+    @Volatile var colorCall = sp.getBoolean("colorCall", true) // 원 색으로 볼 알기: 노란 원 = 스트라이크, 초록 원 = 볼
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -56,7 +57,7 @@ class Cfg(ctx: Context) {
     fun resetTuning() {
         motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 3; maxD = 0; sizeMode = true
         radius = 150; target = 0; curve = true; offset = DEFAULT_OFFSET; cooldown = 800; hold = 20; guide = true
-        zoneMargin = 0
+        zoneMargin = 0; colorCall = true
         color = 0xFFFFFF; ballSet = true
         save()
     }
@@ -88,6 +89,11 @@ class Cfg(ctx: Context) {
     fun hasRegion() = regL >= 0 && regR > regL && regB > regT
     fun hasHit() = hitX >= 0f && hitY >= 0f
     fun hasZone() = zoneL >= 0 && zoneR > zoneL && zoneB > zoneT
+    /**
+     * 볼을 거르려는데 존이 꼭 필요한 경우.
+     * 원 색으로 알면(colorCall) '볼은 안 치기'는 존 없이 되고, '낮은 볼만'은 어느 쪽으로 빠지는지 알아야 해서 존이 필요하다.
+     */
+    fun needsZone() = !hasZone() && ((skipBall && !colorCall) || (skipLow && !skipBall))
 
     fun save() {
         sp.edit()
@@ -100,7 +106,7 @@ class Cfg(ctx: Context) {
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
             .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putString("sizeMap", sizeMap)
             .putInt("zoneL", zoneL).putInt("zoneT", zoneT).putInt("zoneR", zoneR).putInt("zoneB", zoneB)
-            .putBoolean("skipBall", skipBall).putBoolean("skipLow", skipLow).putInt("zoneMargin", zoneMargin)
+            .putBoolean("skipBall", skipBall).putBoolean("skipLow", skipLow).putInt("zoneMargin", zoneMargin).putBoolean("colorCall", colorCall)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

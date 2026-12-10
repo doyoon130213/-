@@ -189,7 +189,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         l.x = if (l.x + miniW / 2 < svc.screenW / 2) p(6) else (svc.screenW - miniW - p(6)).coerceAtLeast(0)
     }
 
-    private fun learnBusy() = svc.learning || svc.editMode() == GuideView.LEARN
+    private fun learnBusy() = svc.learning || svc.regionLearning || svc.editMode() == GuideView.LEARN
 
     /** 작은 버튼을 눌렀을 때: 시작/정지(공 자동 인식 중이면 그만두고 메뉴로) */
     private fun miniTap() {
@@ -363,9 +363,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     }
 
     private fun buildSettings(s: LinearLayout) {
-        s.label("처음 설정")
+        s.label("처음 설정  (자동 인식이 공과 감지 영역을 한꺼번에 찾아요)")
         regionBtn = btn("감지 영역", 12f) { edit(GuideView.REGION) }
-        learnBtn = btn("공 자동 인식", 12f) {
+        learnBtn = btn("자동 인식", 12f) {
             if (learnBusy()) {
                 svc.cancelLearn(); refresh()
             } else {
@@ -378,12 +378,15 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         hitBtn = btn("타격 지점", 12f) { edit(GuideView.HIT) }
         s.addView(hitBtn)
 
-        // 볼 거르기: 공이 들어올 자리(노란 원, 없으면 궤적)가 스트라이크 존 밖이면 치지 않는다.
+        // 볼 거르기: 공이 들어올 자리를 알려 주는 원이 초록이면 볼, 노랑이면 스트라이크.
+        // 원 색을 못 봤을 때나 '낮은 볼'만 거를 때는 스트라이크 존(흰 네모)과 비교한다.
         s.label("볼 거르기")
+        s.toggle("원 색으로 볼 알기 (노랑=스트라이크, 초록=볼)", { cfg.colorCall }) { cfg.colorCall = it; refresh() }
+        s.toggle("볼은 안 치기", { cfg.skipBall }) { cfg.skipBall = it; refresh() }
+        s.toggle("낮은 볼은 안 치기 (존 아래)", { cfg.skipLow }) { cfg.skipLow = it; refresh() }
+        s.gap(4)
         zoneBtn = btn("스트라이크 존", 12f) { edit(GuideView.ZONE) }
         s.addView(zoneBtn)
-        s.toggle("볼은 안 치기 (존 밖 전부)", { cfg.skipBall }) { cfg.skipBall = it; refresh() }
-        s.toggle("낮은 볼은 안 치기 (존 아래)", { cfg.skipLow }) { cfg.skipLow = it; refresh() }
 
         s.label("자세한 상태")
         detailTv = text("", 12f, mut)
@@ -491,16 +494,15 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     }
 
     /** 처음 설정(감지 영역·공·볼 거르기용 존)이 끝났는지 */
-    private fun ready() = cfg.hasRegion() && (cfg.ballSet || cfg.motion) &&
-        !((cfg.skipBall || cfg.skipLow) && !cfg.hasZone())
+    private fun ready() = cfg.hasRegion() && (cfg.ballSet || cfg.motion) && !cfg.needsZone()
 
     /** 지금 해야 할 일 한 줄 (글, 색) */
     private fun nextStep(): Pair<String, Int> = when {
         learnBusy() -> "공을 찾는 중… 공을 날아오게 하세요" to green
         TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
-        !cfg.hasRegion() -> "① 설정의 '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
-        !cfg.ballSet && !cfg.motion -> "② 설정의 '공 자동 인식'으로 공을 알려 주세요" to warn
-        (cfg.skipBall || cfg.skipLow) && !cfg.hasZone() -> "볼을 거르려면 설정의 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
+        !cfg.hasRegion() -> "① 설정의 '자동 인식'을 누르고 공이 두세 번 날아오게 하세요 (영역을 직접 그려도 돼요)" to warn
+        !cfg.ballSet && !cfg.motion -> "② 설정의 '자동 인식'으로 공을 알려 주세요" to warn
+        cfg.needsZone() -> "낮은 볼을 거르려면 설정의 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
         svc.active -> "작동 중 · ■ 정지를 누르면 멈춰요" to green
@@ -512,10 +514,10 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         refreshers.forEach { it() }
         val mode = svc.editMode()
         regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓" else "감지 영역"
-        learnBtn.text = if (learnBusy()) "인식 취소" else "공 자동 인식"
+        learnBtn.text = if (learnBusy()) "인식 취소" else "자동 인식"
         learnBtn.background = round(Color.TRANSPARENT, p(10), if (cfg.ballSet) green else line)
         hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점 (지금: 가운데)"
-        zoneBtn.text = if (mode == GuideView.ZONE) "취소" else if (cfg.hasZone()) "스트라이크 존 ✓" else "스트라이크 존 (흰 네모 그리기)"
+        zoneBtn.text = if (mode == GuideView.ZONE) "취소" else if (cfg.hasZone()) "스트라이크 존 ✓" else "스트라이크 존 (낮은 볼 구분용 · 흰 네모 그리기)"
         pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
         startBtn.text = if (svc.active) "■ 정지" else "▶ 시작"
         startBtn.background = round(if (svc.active) 0xFF3A4A40.toInt() else red, p(12))
@@ -557,7 +559,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         }
         if (panelView == null) return
         val st = if (svc.active) "● 작동 중" else "○ 대기"
-        val skipping = (cfg.skipBall || cfg.skipLow) && cfg.hasZone()
+        val skipping = (cfg.skipBall || cfg.skipLow) && (cfg.hasZone() || cfg.colorCall)
         val takes = if (skipping || svc.takes > 0) " · 거른 볼 ${svc.takes}" else ""
         statusTv.text = "$st · 탭 ${svc.taps}$takes"
         if (settingsOpen) {
