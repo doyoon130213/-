@@ -70,6 +70,9 @@ class CaptureService : Service() {
     val hits get() = engine.hits
     val markerNote get() = engine.markerNote
     val history get() = engine.history
+    val unseenStreak get() = engine.unseenStreak
+    val callWord get() = engine.callWord
+    val callNs get() = engine.callNs
     val lastCall get() = engine.lastCall
     @Volatile var taps = 0; private set
     @Volatile var tapFailed = false; private set

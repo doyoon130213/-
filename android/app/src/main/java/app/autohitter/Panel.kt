@@ -6,6 +6,9 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -38,8 +41,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private val warn = 0xFFFFB4A8.toInt()
     private val bg = 0xF2141B22.toInt()
     private val panelW get() = p(236)
-    private val miniW get() = p(92)
-    private val miniH get() = p(44)
+    private val miniW get() = p(104)
+    private val miniH get() = p(46)
+    private val amber = 0xFFC9831B.toInt()
 
     private var panelView: View? = null
     private var panelLp: WindowManager.LayoutParams? = null
@@ -47,6 +51,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private var settingsOpen = false
     private var advancedOpen = false
     private var miniHinted = false
+    private var miniKey = ""        // 작은 버튼에 지금 그려 둔 글·색(바뀔 때만 다시 칠하려고)
     private val refreshers = mutableListOf<() -> Unit>()
 
     private lateinit var statusTv: TextView
@@ -159,9 +164,12 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val b = TextView(ctx).apply {
             gravity = Gravity.CENTER
             textSize = 15f
+            maxLines = 2
+            includeFontPadding = false
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }
+        miniKey = ""
         val lp = lp(miniW, miniH)
         lp.x = if (cfg.bubX >= 0) cfg.bubX else svc.screenW
         lp.y = if (cfg.bubY >= 0) cfg.bubY else (svc.screenH * 0.3f).toInt()
@@ -509,6 +517,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         cfg.needsZone() -> "낮은 볼을 거르려면 설정의 '스트라이크 존'으로 흰 네모를 그려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
+        svc.active && svc.unseenStreak >= 3 -> "노랑·초록 원이 안 보여서 공을 계속 거르고 있어요 · 원이 감지 영역 안에 뜨는지 설정 › 자세한 상태에서 보세요" to warn
         svc.active && cfg.practice -> "연습 중 · 탭은 안 해요. 설정 › 자세한 상태에서 판정을 보세요" to green
         svc.active -> "작동 중 · ■ 정지를 누르면 멈춰요" to green
         !cfg.skipBall && !cfg.skipLow -> "볼 거르기가 꺼져 있어요 (설정 › '볼은 안 치기'를 켜세요) · ▶ 시작" to warn
@@ -550,14 +559,31 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
 
     fun status() {
         mini?.let { b ->
-            // 줄인 버튼: 시작/정지만. 글이 바뀔 때만 다시 칠한다(100ms마다 불린다).
+            // 줄인 버튼: 시작/정지 + (작동 중이면) 방금 한 판정을 잠깐. 글이 바뀔 때만 다시 칠한다(100ms마다 불린다).
             val busy = learnBusy()
             val t = if (busy) "… 인식 중" else if (svc.active) (if (cfg.practice) "■ 연습중" else "■ 정지") else "▶ 시작"
-            if (b.text.toString() != t) {
-                b.text = t
+            var sub = ""
+            var amberBg = false
+            if (svc.active && !busy) {
+                val age = (System.nanoTime() - svc.callNs) / 1e9
+                if (svc.callNs != 0L && age < 1.6 && svc.callWord.isNotEmpty()) {
+                    sub = svc.callWord
+                    amberBg = sub.endsWith("안 침")     // 거른 공은 주황, 친 공은 초록
+                } else if (svc.unseenStreak >= 3) {
+                    sub = "원 안 보임!"                  // 원이 계속 안 보여서 다 거르고 있다
+                    amberBg = true
+                }
+            }
+            val key = "$t|$sub|$amberBg|$busy|${svc.active}"
+            if (key != miniKey) {
+                miniKey = key
+                if (sub.isEmpty()) b.text = t
+                else b.text = SpannableString("$t\n$sub").apply {
+                    setSpan(RelativeSizeSpan(0.8f), t.length + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 b.background = when {
                     busy -> round(bg, miniH / 2, line)
-                    svc.active -> round(green, miniH / 2, Color.WHITE)
+                    svc.active -> round(if (amberBg) amber else green, miniH / 2, Color.WHITE)
                     else -> round(red, miniH / 2)
                 }
             }

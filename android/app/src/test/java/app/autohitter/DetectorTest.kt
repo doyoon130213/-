@@ -9,6 +9,9 @@ import org.junit.Test
 import kotlin.math.max
 import kotlin.random.Random
 
+/** 장면에 더 그릴 것: (시각, 이번 투구 안의 시각, 투구 번호, 원 그리기) */
+typealias DrawExtra = (Double, Double, Int, (Double, Double, Double, Int) -> Unit) -> Unit
+
 class DetectorTest {
     private val w = 400
     private val h = 300
@@ -385,7 +388,7 @@ class DetectorTest {
         offset: Double, fps: Double, breakX: Double = 0.0,
         zone: Zone? = null, skipBall: Boolean = false, skipLow: Boolean = false, useMarker: Boolean = true,
         dropY: Double = 0.0, colors: List<Int>? = null, colorCall: Boolean = true, logFlights: Boolean = false,
-        unseenBall: Boolean = true,
+        unseenBall: Boolean = true, extra: DrawExtra? = null, noBall: Set<Int> = emptySet(),
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
@@ -410,10 +413,11 @@ class DetectorTest {
                     if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) px[y * w + x] = c
                 }
             }
+            extra?.invoke(t, lt, k, ::disk)
             if (lt in 0.3..1.0) disk(ax, ay, ar, colors?.get(k) ?: YELLOW) // 노란 원(0xAABBGGRR = R E0, G BC, B 2A)
             // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
             val s = (lt - 1.0) / 0.45
-            if (s >= 0) {
+            if (s >= 0 && k !in noBall) {
                 val z = 7.0 - 6.0 * s
                 if (z > 0.6) {
                     val x0 = 150.0; val y0 = 120.0
@@ -735,6 +739,8 @@ class DetectorTest {
         // 잔디 같은 어두운 초록, 큰 네모, 영역 가장자리에 걸친 초록, 아주 큰 초록은 원으로 보지 않는다
         assertNull(markerOf(markerFrame { _, rect -> rect(0, 0, 300, 400, 0xFF3C8232.toInt()) }))
         assertNull(markerOf(markerFrame { _, rect -> rect(100, 150, 190, 240, GREEN) }))
+        // 꽉 찬 노란 네모(표시 칸·배너)도 원이 아니다
+        assertNull(markerOf(markerFrame { _, rect -> rect(100, 150, 140, 190, YELLOW) }))
         assertNull(markerOf(markerFrame { disk, _ -> disk(10.0, 200.0, 24.0, GREEN) }))
         assertNull(markerOf(markerFrame { disk, _ -> disk(150.0, 200.0, 150.0, GREEN) }))
         // 노란 원과 초록 원이 함께 보이면 더 큰(진한 부분이 넓은) 쪽
@@ -859,6 +865,118 @@ class DetectorTest {
         assertEquals(3, r.eng.hits)
         assertEquals(0, r.eng.takes)
         assertTrue(r.eng.history, r.eng.history.contains("거르기 꺼짐"))
+    }
+
+    // ---------- 판정 믿음직하게 (1.12) ----------
+
+    /** 초록 원을 못 알아볼 만큼 어두운 색(배경과 비슷) */
+    private val INVISIBLE = rgbInt(70, 80, 75)
+
+    private fun ghostAt(k: Int) = GHOST_PITCHES[k]
+
+    /** 처음부터 화면에 붙박이로 있는 노란 점(점수판 불빛 같은 것)은 원으로 안 센다. 원이 안 보이는 공을 스트라이크로 착각하지 않는다. */
+    @Test
+    fun ignoresStaticYellowOnScreen() {
+        val hud: DrawExtra = { _, _, _, disk -> disk(40.0, 40.0, 14.0, YELLOW) }
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, skipBall = true, colors = listOf(GREEN, INVISIBLE, YELLOW), extra = hud)
+            assertEquals("fps=$fps taps=${r.taps}", 1, r.taps.size)
+            assertEquals(2, r.eng.takes)
+            assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[0].at, 0.03)
+        }
+    }
+
+    /** 오래(6초 넘게) 안 사라지는 원은 투구 전에 잠깐 뜨는 원이 아니라서 증거로 쓰지 않는다. */
+    @Test
+    fun givesUpOnCirclesThatNeverGoAway() {
+        val w = 300; val h = 400
+        val cfg = EngineCfg(
+            find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
+            sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
+            useMarker = true, tapMarker = true, curve = true, offset = 0.15, cooldown = 0.8, unit = 300f,
+            skipBall = true,
+        )
+        val eng = Engine()
+        var noteAt3 = ""; var seenAt3 = false
+        var noteAt8 = ""; var seenAt10 = true
+        for (i in 0 until 330) {
+            val t = i / 30.0
+            val px = IntArray(w * h) { 0xFF302820.toInt() }
+            if (t >= 0.5) for (y in 180..220) for (x in 130..170) if ((x - 150) * (x - 150) + (y - 200) * (y - 200) <= 400) px[y * w + x] = YELLOW
+            eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)
+            if (i == 90) { noteAt3 = eng.markerNote; seenAt3 = eng.markerSeen }
+            if (i == 240) noteAt8 = eng.markerNote
+            if (i == 329) seenAt10 = eng.markerSeen
+        }
+        assertTrue(noteAt3, seenAt3 && noteAt3.startsWith("노랑") && !noteAt3.contains("무시"))
+        assertTrue(noteAt8, noteAt8.contains("계속 떠 있어서 무시"))
+        assertTrue("오래 뜬 원을 계속 목표로 삼는다", !seenAt10)
+    }
+
+    /** 시작하자마자 이미 떠 있던 원은 투구 전에 뜬 원이 아니라서 증거로 안 센다(그 공은 원을 못 본 것으로 거른다). */
+    @Test
+    fun ignoresMarkerThatWasThereFromTheStart() {
+        val early: DrawExtra = { t, _, k, disk -> if (k == 0 && t < 0.9) disk(ghostAt(0).first, ghostAt(0).second, ghostAt(0).third, YELLOW) }
+        val r = runGhostPitches(0.15, 30.0, skipBall = true, colors = listOf(INVISIBLE, YELLOW, YELLOW), extra = early)
+        assertEquals("taps=${r.taps}", 2, r.taps.size)
+        assertEquals(1, r.eng.takes)
+        assertTrue(r.eng.history, r.eng.history.contains("원을 못 봄"))
+    }
+
+    /** 공 크기에 전혀 안 맞는 큰 노란 덩어리(화면 표시)는 원이 아니다. */
+    @Test
+    fun ignoresYellowBlobOfWrongSize() {
+        val banner: DrawExtra = { _, lt, k, disk -> if (k == 1 && lt in 0.3..1.0) disk(150.0, 200.0, 80.0, YELLOW) }
+        val r = runGhostPitches(0.15, 30.0, skipBall = true, colors = listOf(YELLOW, INVISIBLE, YELLOW), extra = banner)
+        assertEquals("taps=${r.taps}", 2, r.taps.size)
+        assertEquals(1, r.eng.takes)
+    }
+
+    /** 공 없이 원만 뜬 투구(초록)의 증거가 남아 다음 공(노랑)을 볼로 잘못 판정하면 안 된다. */
+    @Test
+    fun staleEvidenceDoesNotLeakIntoNextPitch() {
+        for (fps in listOf(30.0, 60.0)) {
+            val r = runGhostPitches(0.15, fps, skipBall = true, colors = listOf(YELLOW, GREEN, YELLOW), noBall = setOf(1))
+            assertEquals("fps=$fps taps=${r.taps}", 2, r.taps.size)
+            assertEquals(0, r.eng.takes)
+            assertEquals(2 * GHOST_CYC + 1.45 - 0.15, r.taps[1].at, 0.03)
+            assertEquals("노랑 · 침", r.eng.callWord)
+        }
+    }
+
+    /** 노란 원 둘레에 흐린 초록 큰 원이 같이 뜨면 볼이다. 흐린 노란 큰 원이 같이 뜨면 스트라이크다. */
+    @Test
+    fun greenHintBeatsYellowGhost() {
+        val hintG = rgbInt(60, 140, 70)
+        val hintY = rgbInt(200, 170, 70)
+        fun hint(c: Int): DrawExtra = { _, lt, k, disk -> if (k == 1 && lt in 0.3..1.0) disk(ghostAt(1).first, ghostAt(1).second, 40.0, c) }
+        for (fps in listOf(30.0, 60.0)) {
+            val g = runGhostPitches(0.15, fps, skipBall = true, extra = hint(hintG))
+            assertEquals("fps=$fps taps=${g.taps}", 2, g.taps.size)
+            assertEquals(1, g.eng.takes)
+            val y = runGhostPitches(0.15, fps, skipBall = true, extra = hint(hintY))
+            assertEquals("fps=$fps taps=${y.taps}", 3, y.taps.size)
+            assertEquals(0, y.eng.takes)
+        }
+    }
+
+    /** 방금 판정을 짧게 남긴다('초록 · 안 침', '노랑 · 침', '못 봄 · 안 침'). 원이 안 보여서 거른 공이 연달아 몇 개인지도 센다. */
+    @Test
+    fun remembersWhatItDecided() {
+        val g = runGhostPitches(0.15, 30.0, skipBall = true, colors = listOf(YELLOW, YELLOW, GREEN))
+        assertEquals("초록 · 안 침", g.eng.callWord)
+        assertEquals(0, g.eng.unseenStreak)
+        val y = runGhostPitches(0.15, 30.0, skipBall = true, colors = listOf(INVISIBLE, INVISIBLE, YELLOW))
+        assertEquals("노랑 · 침", y.eng.callWord)
+        assertEquals(0, y.eng.unseenStreak)
+        val u = runGhostPitches(0.15, 30.0, skipBall = true, colors = listOf(INVISIBLE, INVISIBLE, INVISIBLE))
+        assertEquals("못 봄 · 안 침", u.eng.callWord)
+        assertEquals(3, u.eng.unseenStreak)
+        assertEquals(0, u.taps.size)
+        // 거르기를 끄면 그냥 친다
+        val off = runGhostPitches(0.15, 30.0, colors = listOf(INVISIBLE, INVISIBLE, INVISIBLE))
+        assertEquals("침", off.eng.callWord)
+        assertEquals(3, off.taps.size)
     }
 
     // ---------- 감지 영역 자동 인식 (1.10) ----------

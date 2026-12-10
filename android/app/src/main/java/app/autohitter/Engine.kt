@@ -147,13 +147,27 @@ class Engine {
     private var lastTs = 0.0
     private var coolUntil = 0.0
 
-    // 노란 원: 0.2초 넘게 같은 자리·같은 크기로 있어야 인정한다(날아오는 금색 공을 노란 원으로 착각하지 않게).
-    private var mkCand: Marker? = null      // 지켜보기 시작한 원(처음 모습)
-    private var mkCandTs = 0.0
+    /**
+     * 화면에서 지켜보는 원 하나. 위치·색이 같은 원을 프레임마다 이어 붙인다.
+     * 0.2초 넘게 같은 자리·같은 크기로 있어야 인정한다(날아오는 금색 공을 원으로 착각하지 않게).
+     * 처음부터 화면에 있던 것(점수판 불빛 같은 붙박이)과 오래(6초 넘게) 안 사라지는 것은 투구 전에 잠깐 뜨는 원이 아니라서 무시한다.
+     */
+    private class MkTrack(var m: Marker, var first: Double) {
+        val born = first            // 이 자리에서 처음 보인 때(모양이 바뀌어 다시 지켜봐도 그대로)
+        var x0 = m.x; var y0 = m.y; var r0 = m.r
+        var last = first
+        var counted = false         // 유효해진 뒤 증거로 센 적이 있다
+        fun restart(b: Marker, ts: Double) { m = b; first = ts; x0 = b.x; y0 = b.y; r0 = b.r; last = ts; counted = false }
+    }
+    private val mkTracks = ArrayList<MkTrack>()
+    private var baseTs = -1.0               // 지켜보기 시작한 때. 이때부터 있던 원은 투구 전 원이 아니다.
     private var ghost: Marker? = null       // 진한 원 = 유령 공(자리 + 크기)
     private var ghostTs = -10.0
     private var hint: Marker? = null        // 큰 원 = 자리만
     private var hintTs = -10.0
+    // 이번 투구에서 본 원의 색(증거): 유효한 초록·노랑 원을 마지막으로 본 때. 초록이 한 번이라도 보이면 볼이다.
+    private var greenTs = -10.0
+    private var yellowTs = -10.0
 
     // 화면 표시·기록용 상태
     @Volatile var seen = false; private set
@@ -169,6 +183,9 @@ class Engine {
     @Volatile var lastCall: String = ""; private set            // 마지막 공 판정('낮은 볼 · 안 침' 등)
     @Volatile var takes = 0; private set                        // 볼이라서 안 친 공 수
     @Volatile var hits = 0; private set                         // 친(연습이면 칠) 공 수
+    @Volatile var unseenStreak = 0; private set                 // 원이 안 보여서 연달아 거른 공 수
+    @Volatile var callWord: String = ""; private set            // 방금 판정('볼 · 안 침' 등, 화면에 잠깐 보여 준다)
+    @Volatile var callNs = 0L; private set                      // 그 판정을 내린 시각(System.nanoTime)
     @Volatile var markerNote: String = ""; private set          // 지금 보이는 원의 색·크기(문제 찾기용)
     @Volatile var history: String = ""; private set             // 최근 판정 기록(최근 것이 위)
     private val hist = ArrayList<String>()
@@ -178,6 +195,21 @@ class Engine {
         hist.add(0, "$pitchNo. $s")
         while (hist.size > 5) hist.removeAt(hist.size - 1)
         history = hist.joinToString("\n")
+    }
+    /** 방금 한 판정을 화면에 잠깐 보여 주려고 남긴다('초록 · 안 침'). 원이 안 보여서 거른 공이 연달아 몇 개인지도 센다. */
+    private fun decided(tag: String, skipped: Boolean) {
+        val act = if (skipped) "안 침" else "침"
+        callWord = if (tag.isEmpty()) act else "$tag · $act"
+        callNs = System.nanoTime()
+        unseenStreak = if (skipped && unseenCall) unseenStreak + 1 else 0
+    }
+    /** 판정을 무엇으로 했는지 짧게(작은 버튼에 잠깐 보여 줄 말) */
+    private fun brief(call: Call?): String = when {
+        callBy == "초록 원" -> "초록"
+        callBy == "노란 원" -> "노랑"
+        unseenCall -> "못 봄"
+        call != null -> call.label
+        else -> "판정 불가"
     }
     @Volatile var planNote: String = ""; private set            // 아직 칠 때를 못 정한 이유(문제 찾기용)
     var pathNow: FloatArray? = null; private set                // 이번 프레임에 예측한 궤적(x, y 쌍, 기록용)
@@ -206,7 +238,11 @@ class Engine {
         coolUntil = 0.0
         ghostTs = -10.0
         hintTs = -10.0
-        mkCand = null
+        greenTs = -10.0
+        yellowTs = -10.0
+        mkTracks.clear()
+        baseTs = -1.0
+        unseenStreak = 0
     }
 
     fun frame(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, now: Double, c: EngineCfg, active: Boolean): TapPlan? {
@@ -217,7 +253,7 @@ class Engine {
         lastTs = ts
         zone = c.zone
 
-        if (c.useMarker) watchMarker(px, stride, rx, ry, rw, rh, ts, c) else rawMarker = null
+        if (c.useMarker) watchMarker(px, stride, rx, ry, rw, rh, ts, c) else { rawMarker = null; markerNote = "" }
         // 진한 원은 공을 던질 때 사라지고 공은 1초 안에 도착하므로 1.5초까지만, 큰 원은 3초까지 쓴다.
         val g = if (c.useMarker && ts - ghostTs < 1.5) ghost else null
         val h = if (c.useMarker && ts - hintTs < 3.0) hint else null
@@ -263,6 +299,7 @@ class Engine {
             takes++
             lastCall = "${call.label} · 안 침 ($callBy)"
             note("${call.label} → 안 침 ($callBy)")
+            decided(brief(call), true)
             pitchInfo += " · ${call.label} → 안 침"
             lastHow = plan.why + "·" + call.label
             lastDbg = planDbg
@@ -270,6 +307,8 @@ class Engine {
             plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
             ghostTs = -10.0
             hintTs = -10.0
+            greenTs = -10.0
+            yellowTs = -10.0
             tracks.clear()
             best = null
             return null
@@ -278,11 +317,14 @@ class Engine {
             lastCall = "${call.label} · 침 ($callBy)"
             pitchInfo += " · ${call.label}"
             note("${call.label} → 침 ($callBy)")
+            decided(brief(call), false)
         } else if ((c.zone != null || c.colorCall) && (c.skipBall || c.skipLow)) {
             lastCall = "원도 도착 자리도 몰라 그냥 침"
             note("판정 못 함 → 침")
+            decided(brief(null), false)
         } else {
-            note("거르기 꺼짐 → 침")
+            note(if (c.skipBall || c.skipLow) "원 색도 존도 못 써서 → 침" else "거르기 꺼짐 → 침")
+            decided("", false)
         }
         hits++
 
@@ -298,6 +340,8 @@ class Engine {
         // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
         ghostTs = -10.0
         hintTs = -10.0
+        greenTs = -10.0
+        yellowTs = -10.0
         tracks.clear()
         best = null
         return TapPlan(max(at, now), hx, hy, plan.why)
@@ -339,34 +383,90 @@ class Engine {
         }
     }
 
-    /** 노란 원을 찾아, 0.2초 넘게 같은 자리·크기로 있으면 목표로 기억한다. */
+    /**
+     * 노랑·초록 원을 모두 찾아 하나씩 따라가며, 투구 전에 잠깐 뜨는 원만 인정한다.
+     *  - 0.2초 넘게 같은 자리·같은 크기로 있을 것(움직이는 공은 아니다)
+     *  - 지켜보기 시작한 뒤에 새로 떴을 것(처음부터 있던 불빛·표시는 아니다), 6초 넘게 안 사라지지 않을 것
+     *  - 진한 원은 공 크기쯤일 것(도착 크기의 0.5~2.5배)
+     * 인정한 원은 목표(ghost·hint)로 기억하고, 색은 이번 투구의 증거(greenTs·yellowTs)로 남긴다.
+     * 가장 큰 원 하나만 보면 더 큰 엉뚱한 노란 표시에 진짜 원이 가려지므로 모든 원을 각자 따진다.
+     */
     private fun watchMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, c: EngineCfg) {
-        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat(), maxGreen = c.unit * 0.3f, greenToo = c.colorCall, minGreenHint = c.unit * 0.03f)
-        rawMarker = raw
-        markerNote = if (raw == null) "" else {
-            val c0 = raw.rgb
-            "${if (raw.green) "초록" else "노랑"}${if (raw.solid) "" else "(흐린 큰 원)"} " +
-                "(${c0 and 255},${(c0 shr 8) and 255},${(c0 shr 16) and 255}) 지름 ${(raw.r * 2).toInt()}px"
+        val blobs = det.findMarkerBlobs(
+            px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat(),
+            maxGreen = c.unit * 0.3f, greenToo = c.colorCall, minGreenHint = c.unit * 0.03f,
+        )
+        rawMarker = blobs.firstOrNull()
+        if (baseTs < 0) baseTs = ts
+
+        // 이어 붙이기: 같은 색이고 가까우며 크기가 비슷한 것끼리
+        val used = BooleanArray(blobs.size)
+        val matched = HashSet<MkTrack>()
+        for (t in mkTracks) {
+            var bi = -1
+            var bd = Double.MAX_VALUE
+            for ((i, b) in blobs.withIndex()) {
+                if (used[i] || b.green != t.m.green) continue
+                val d = hypot((b.x - t.m.x).toDouble(), (b.y - t.m.y).toDouble())
+                if (d > max(4f, 0.35f * max(t.m.r, b.r))) continue
+                if (b.r < t.m.r * 0.7f || b.r > t.m.r * 1.4f) continue
+                if (d < bd) { bd = d; bi = i }
+            }
+            if (bi < 0) continue
+            used[bi] = true
+            matched.add(t)
+            val b = blobs[bi]
+            // 처음 모습에서 조금이라도 움직이거나 커지면(날아오는 공) 원이 아니다: 처음부터 다시 지켜본다
+            val steady = hypot((b.x - t.x0).toDouble(), (b.y - t.y0).toDouble()) < max(2f, b.r * 0.06f) &&
+                abs(b.r - t.r0) < t.r0 * 0.08f && b.solid == t.m.solid
+            if (!steady) { t.restart(b, ts); continue }
+            t.m = b
+            t.last = ts
         }
-        if (raw == null) { mkCand = null; return }
-        val first = mkCand
-        val same = first != null && first.solid == raw.solid && first.green == raw.green &&
-            hypot(raw.x - first.x, raw.y - first.y) < max(2f, raw.r * 0.06f) &&
-            abs(raw.r - first.r) < first.r * 0.08f
-        if (!same) { mkCand = raw; mkCandTs = ts; return }
-        if (ts - mkCandTs < 0.2) return
-        if (raw.solid) {
-            // 노란 원은 공 크기쯤이라서, 배운 도착 크기(없으면 기본값)의 절반보다 작을 수 없다.
-            val expect = sizes.at(raw.x / c.unit.toDouble(), raw.y / c.unit.toDouble())?.times(c.unit) ?: (c.targetD / 2.0)
-            if (raw.r < expect * 0.5) return
-            // 초록은 화면 속 다른 초록과 헷갈리지 않게 공 크기쯤인 것만 믿는다(위에서 보는 노란 원은 그대로 둔다).
-            if (raw.green && raw.r > expect * 2.2) return
-            ghost = raw
-            ghostTs = ts
-        } else {
-            hint = raw
-            hintTs = ts
+        mkTracks.removeAll { it !in matched && ts - it.last > 0.25 }
+        for ((i, b) in blobs.withIndex()) if (!used[i] && mkTracks.size < 16) mkTracks.add(MkTrack(b, ts))
+
+        // 인정할 원 고르기
+        var bestG: Marker? = null
+        var bestH: Marker? = null
+        var shown: MkTrack? = null
+        var shownOk = false
+        for (t in mkTracks) {
+            if (t.last != ts) continue
+            val b = t.m
+            val expect = sizes.at(b.x / c.unit.toDouble(), b.y / c.unit.toDouble())?.times(c.unit) ?: (c.targetD / 2.0)
+            val stuck = ts - t.born > STATIC_MARK_S                       // 6초 넘게 안 사라진다: 붙박이
+            val fromStart = t.born - baseTs <= 0.12                        // 지켜보기 전부터 있었다
+            val ok = !stuck && !fromStart && ts - t.first >= 0.2 &&
+                (!b.solid || (b.r >= expect * 0.5 && b.r <= expect * 2.5))
+            if (shown == null || (ok && !shownOk) || (ok == shownOk && b.r > shown.m.r)) { shown = t; shownOk = ok }
+            if (!ok) continue
+            if (!t.counted) {
+                t.counted = true
+                // 새 원이 떴다: 앞서 보이던 원이 사라진 지 한참(MK_GAP) 지났으면 다른 투구라서 그 색 증거는 버린다.
+                // (공을 못 쳐다본 투구의 증거가 남아 다음 공을 잘못 판정하지 않게)
+                if (ts - max(greenTs, yellowTs) > MK_GAP) { greenTs = -10.0; yellowTs = -10.0 }
+            }
+            if (b.green) greenTs = ts else yellowTs = ts
+            if (b.solid) { if (bestG == null || b.r > bestG.r) bestG = b }
+            else if (bestH == null || b.r > bestH.r) bestH = b
         }
+        bestG?.let { ghost = it; ghostTs = ts }
+        bestH?.let { hint = it; hintTs = ts }
+
+        markerNote = shown?.let { t ->
+            val b = t.m
+            val c0 = b.rgb
+            "${if (b.green) "초록" else "노랑"}${if (b.solid) "" else "(흐린 큰 원)"} " +
+                "(${c0 and 255},${(c0 shr 8) and 255},${(c0 shr 16) and 255}) 지름 ${(b.r * 2).toInt()}px" +
+                when {
+                    shownOk -> ""
+                    ts - t.born > STATIC_MARK_S -> " · 계속 떠 있어서 무시"
+                    t.born - baseTs <= 0.12 -> " · 처음부터 있어서 무시"
+                    ts - t.first < 0.2 -> " · 확인 중"
+                    else -> " · 크기가 안 맞아 무시"
+                }
+        } ?: ""
     }
 
     /**
@@ -382,34 +482,39 @@ class Engine {
 
     /**
      * 볼 판정. 거르지 않으면 null.
-     *  - 원 색으로 판정(기본): 노란 원 = 스트라이크, 초록 원 = 볼. 존이 있으면 초록 원이 어느 쪽으로 빠지는지도 본다(낮은 볼만 거를 때).
-     *  - 원을 못 봤거나 색 판정을 껐으면: 존이 있고 공이 어디로 올지 알 때 존과 비교한다.
+     *  - 원 색으로 판정(기본): 이번 투구에서 초록 원이 한 번이라도 보였으면 볼, 노란 원만 보였으면 스트라이크.
+     *    (초록 원이 오면 존이 있을 때 어느 쪽으로 빠지는지도 본다: 낮은 볼만 거를 때 필요)
+     *  - 원이 하나도 안 보였으면: '볼은 안 치기'를 켠 경우 볼로 본다(노란 원은 잘 보이니 안 보이는 공은 초록일 가능성이 크다).
+     *  - 색 판정을 껐거나 원을 안 쓰면: 존이 있고 공이 어디로 올지 알 때 존과 비교한다.
      * 무엇으로 판정했는지는 callBy에 남긴다.
      */
     private fun callOf(plan: Plan, c: EngineCfg): Call? {
         callBy = ""
+        unseenCall = false
         if (!c.skipBall && !c.skipLow) return null
         val a = plan.arr
         val z = c.zone
-        val tm = target
-        if (c.colorCall && tm != null) {
-            if (!tm.green) { callBy = "노란 원"; return Call.STRIKE }
-            callBy = "초록 원"
-            if (z != null && a != null) {
-                val j = Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
-                if (j != Call.STRIKE) return j
+        if (c.colorCall && c.useMarker) {
+            val green = lastTs - greenTs <= MK_MEMORY
+            val yellow = lastTs - yellowTs <= MK_MEMORY
+            if (green) {
+                callBy = "초록 원"
+                if (z != null && a != null) {
+                    val j = Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
+                    if (j != Call.STRIKE) return j
+                }
+                return Call.BALL
             }
-            return Call.BALL
+            if (yellow) { callBy = "노란 원"; return Call.STRIKE }
+            if (c.unseenBall && c.skipBall) { callBy = "원을 못 봄"; unseenCall = true; return Call.BALL }
         }
         if (z != null && a != null) {
             callBy = plan.where
             return Call.judge(a[0], a[1], a[2], z, c.zoneMargin.toDouble())
         }
-        // 원도 못 봤고 존으로도 못 가린다: 노란 원은 잘 보이니, 안 보이는 공은 초록(볼)일 가능성이 크다.
-        // (볼은 안 치기를 켠 경우만. 원을 아예 안 쓰거나 '낮은 볼만' 거를 때는 모르는 공을 친다.)
-        if (c.colorCall && c.unseenBall && c.useMarker && c.skipBall) { callBy = "원을 못 봄"; return Call.BALL }
         return null
     }
+    private var unseenCall = false
     private var callBy = ""
 
     /**
@@ -701,5 +806,11 @@ class Engine {
         const val MIN_PLAN_FRAC = 0.2
         const val MIN_PLAN_FRAC_GHOST = 0.25
         const val MIN_PLAN_FRAC_BEND = 0.3
+        /** 원이 이만큼(초) 넘게 안 사라지면 투구 전 표시가 아니라 화면에 붙박인 것이다 */
+        const val STATIC_MARK_S = 6.0
+        /** 원 색 증거를 기억하는 시간(초): 던지기 전에 본 원의 색으로 도착 직전에 판정한다 */
+        const val MK_MEMORY = 3.0
+        /** 원이 사라지고 이만큼(초) 지난 뒤에 새 원이 뜨면 다음 투구다(한 투구의 원들은 서로 겹치거나 이어서 뜬다) */
+        const val MK_GAP = 0.8
     }
 }

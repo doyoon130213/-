@@ -44,7 +44,7 @@ class Cfg(ctx: Context) {
     @Volatile var zoneT = sp.getInt("zoneT", -1)
     @Volatile var zoneR = sp.getInt("zoneR", -1)
     @Volatile var zoneB = sp.getInt("zoneB", -1)
-    @Volatile var skipBall = sp.getBoolean("skipBall", false)  // 볼(존 밖)은 안 치기
+    @Volatile var skipBall = sp.getBoolean("skipBall", true)   // 볼(초록 원·존 밖)은 안 치기
     @Volatile var skipLow = sp.getBoolean("skipLow", false)    // 낮은 볼(존 아래)은 안 치기
     @Volatile var zoneMargin = sp.getInt("zoneMargin", 0)      // 존 여유(px, +면 넓게)
     @Volatile var colorCall = sp.getBoolean("colorCall", true) // 원 색으로 볼 알기: 노란 원 = 스트라이크, 초록 원 = 볼
@@ -60,7 +60,7 @@ class Cfg(ctx: Context) {
     fun resetTuning() {
         motion = false; moveOnly = true; useMarker = true; tapMarker = true; tol = 40; motionThresh = 30; minD = 3; maxD = 0; sizeMode = true
         radius = 150; target = 0; curve = true; offset = DEFAULT_OFFSET; cooldown = 800; hold = 20; guide = true
-        zoneMargin = 0; colorCall = true; unseenBall = true
+        zoneMargin = 0; colorCall = true; unseenBall = true; skipBall = true
         color = 0xFFFFFF; ballSet = true
         save()
     }
@@ -85,6 +85,12 @@ class Cfg(ctx: Context) {
         if (sp.getInt("ver", 0) < 7) {
             if (offset == 45) offset = DEFAULT_OFFSET
             sp.edit().putInt("ver", 7).apply()
+            save()
+        }
+        // 1.12 업데이트: '볼은 안 치기'를 기본으로 켠다(볼을 거르는 것이 이 기능을 쓰는 이유라서). 끄고 싶으면 설정에서 끈다.
+        if (sp.getInt("ver", 0) < 8) {
+            skipBall = true; colorCall = true; unseenBall = true
+            sp.edit().putInt("ver", 8).apply()
             save()
         }
     }

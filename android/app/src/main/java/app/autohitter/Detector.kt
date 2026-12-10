@@ -158,9 +158,9 @@ class Detector {
      * 노랑(r이 g에 가깝다)과 하늘색(b가 g에 가깝다)은 제외한다.
      */
     private fun isGreenHue(r: Int, g: Int, b: Int): Boolean {
-        if (g < 120 || g < r || g < b) return false
+        if (g < 110 || g < r || g < b) return false
         val d = g - minOf(r, b)
-        if (d < g * 0.35f) return false
+        if (d < g * 0.3f) return false
         return if (r >= b) (r - b) < 0.8f * d else (b - r) <= 0.9f * d
     }
 
@@ -177,6 +177,18 @@ class Detector {
         px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float,
         maxGreen: Float = maxD, greenToo: Boolean = true, minGreenHint: Float = 0f,
     ): Marker? {
+        val all = findMarkerBlobs(px, stride, rx, ry, rw, rh, minD, maxD, maxGreen, greenToo, minGreenHint)
+        return all.firstOrNull { it.solid } ?: all.firstOrNull()
+    }
+
+    /**
+     * 원 후보를 모두 돌려준다(큰 것부터, 최대 8개). 화면에 노란 표시나 초록 표시가 여러 개 있어도
+     * 가장 큰 것 하나에 가려지지 않게 하나씩 따라가며 따져 볼 수 있다.
+     */
+    fun findMarkerBlobs(
+        px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float,
+        maxGreen: Float = maxD, greenToo: Boolean = true, minGreenHint: Float = 0f,
+    ): List<Marker> {
         val n = rw * rh
         if (mask.size < n) { mask = ByteArray(n); queue = IntArray(n) }
         var m = 0
@@ -200,11 +212,8 @@ class Detector {
                 if (code != 0) any = true
             }
         }
-        if (!any) return null
-        var bestSolid: Marker? = null
-        var bestAny: Marker? = null
-        var bestSolidN = 0
-        var bestAnyN = 0
+        if (!any) return emptyList()
+        val out = ArrayList<Marker>()
         for (s in 0 until n) {
             val sv = mask[s].toInt()
             if (sv == 0 || sv == 3) continue
@@ -248,24 +257,21 @@ class Detector {
                 if (d > maxGreen) continue
                 // 반투명한 큰 초록 원은 자리만 알려 주는 큰 원일 때만(작은 초록 점·잔디 조각은 제외)
                 if (!solid && (bw + bh) / 4f < minGreenHint) continue
-                // 영역 가장자리에 걸친 덩어리는 잘린 잔디·표시일 수 있다. 동그란 원은 사각형을 약 79% 채운다(꽉 찬 네모는 제외).
+                // 영역 가장자리에 걸친 덩어리는 잘린 잔디·표시일 수 있다.
                 if (minX == 0 || minY == 0 || maxX == rw - 1 || maxY == rh - 1) continue
-                if (cnt > bw * bh * 0.93f) continue
             }
+            // 동그란 원은 사각형을 약 79% 채운다. 꽉 찬 네모(화면의 표시 칸·배너)는 원이 아니다(노랑·초록 모두).
+            if (cnt > bw * bh * 0.93f) continue
             val cx = rx + sx.toFloat() / cnt
             val cy = ry + sy.toFloat() / cnt
             val rgb = (0xFF shl 24) or ((sb / cnt).toInt() shl 16) or ((sg / cnt).toInt() shl 8) or (sr / cnt).toInt()
-            if (solid) {
-                if (cores > bestSolidN) {
-                    bestSolidN = cores
-                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green, rgb)
-                }
-            } else if (cnt > bestAnyN) {
-                bestAnyN = cnt
-                bestAny = Marker(cx, cy, (bw + bh) / 4f, false, green, rgb)
-            }
+            out.add(
+                if (solid) Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green, rgb)
+                else Marker(cx, cy, (bw + bh) / 4f, false, green, rgb),
+            )
         }
-        return bestSolid ?: bestAny
+        out.sortByDescending { it.r }
+        return if (out.size > 8) out.subList(0, 8) else out
     }
 
     /**
