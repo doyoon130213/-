@@ -383,17 +383,19 @@ class DetectorTest {
      * breakX: 변화구처럼 마지막에 옆으로 휘는 양(px). 공은 처음엔 노란 원에서 그만큼 비껴간 곳을 향해 온다.
      * green: 이 번호의 공은 볼(초록 원). fake: 원이 떠 있는 동안(던지기 전) 다가오는 공처럼 커지는 하얀 것을 그린다.
      * after: 공이 지나간 뒤 이 시각(장면 안 시각)부터 0.25초 동안 제자리에서 공처럼 커지다 사라지는 하얀 것을 그린다.
+     * zone: 흰 네모(스트라이크 존)를 안다고 엔진에 알려 준다. blob: 늘 같은 자리에 있는 작은 초록 무늬(전광판 글자 같은 것)를 그린다.
      */
     private fun runGhostPitches(
         offset: Double, fps: Double, breakX: Double = 0.0,
         green: Set<Int> = emptySet(), takeBalls: Boolean = false, fake: Boolean = false, after: Double = -1.0,
+        zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(),
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
             find = FindParams(FindParams.WHITE, 0xFFFFFF, 40, 30, 3f, 70f),
             sizeMode = true, targetD = 40f, hitX = 150f, hitY = 200f, radius = 100f,
             useMarker = true, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
-            takeBalls = takeBalls,
+            takeBalls = takeBalls, zone = zone,
         )
         val eng = Engine()
         val rec = Recorder()
@@ -414,7 +416,8 @@ class DetectorTest {
                 }
             }
             // 노란 원(0xAABBGGRR = R E0, G BC, B 2A), 볼이면 초록 원(R 40, G D0, B 50)
-            if (lt in 0.3..1.0) disk(ax, ay, ar, if (k in green) GREEN_GHOST else 0xFF2ABCE0.toInt())
+            if (lt in 0.3..1.0 && k !in noCircle) disk(ax, ay, ar, if (k in green) GREEN_GHOST else 0xFF2ABCE0.toInt())
+            if (blob) disk(270.0, 30.0, 8.0, GREEN_GHOST)
             // 던지기 전에 원근으로 커지며 다가오는 하얀 것(투수 몸 등): 원이 떠 있으니 공이 아니다
             if (fake && lt in 0.35..0.95) {
                 val z = 7.0 - 6.0 * (lt - 0.35) / 0.6
@@ -604,6 +607,93 @@ class DetectorTest {
         val same = SpeedMap()
         repeat(12) { same.add(0.45, 0.01 * (it % 3)) }
         assertEquals(0.0, same.corr(0.6), 1e-12)
+    }
+
+    /**
+     * 흰 네모(가는 흰 선 네 개): 여러 해상도에서 찾고, 빨간 반투명 막이 덮여도 찾는다.
+     * 비슷한 흰 줄·글자만 있는 화면에서는 못 찾는다.
+     */
+    @Test
+    fun findsStrikeZoneBox() {
+        for (sc in listOf(0.56f, 1f, 1.5f)) for (tint in listOf(false, true)) {
+            val w = (968 * sc).toInt(); val h = (2376 * sc).toInt()
+            val rnd = Random(7)
+            fun scene(box: Boolean): IntArray {
+                // 어둡고 얼룩진 배경 + 흰 글자 덩어리 + 화면을 가로지르는 흰 줄(네모가 아님)
+                val px = IntArray(w * h) { val v = 40 + rnd.nextInt(40); rgba(v, v + 10, v + 5) }
+                fun rect(l: Float, t: Float, r: Float, b: Float, c: Int) {
+                    for (y in (t * sc).toInt() until (b * sc).toInt()) for (x in (l * sc).toInt() until (r * sc).toInt()) px[y * w + x] = c
+                }
+                for (i in 0 until 6) rect(100f + i * 30, 600f, 120f + i * 30, 630f, rgba(240, 240, 240))
+                rect(0f, 2000f, 968f, 2003f, rgba(235, 235, 235))
+                if (box) {
+                    val c = rgba(225, 228, 230)
+                    rect(506f, 1382f, 776f, 1385f, c); rect(506f, 1760f, 776f, 1763f, c)
+                    rect(506f, 1382f, 509f, 1763f, c); rect(773f, 1382f, 776f, 1763f, c)
+                }
+                // 네모 둘레를 덮는 빨간 반투명 막(게임 사진에 있던 것): 흰 선도 분홍빛이 된다
+                if (tint) for (y in (1350 * sc).toInt() until (1800 * sc).toInt()) for (x in (470 * sc).toInt() until (810 * sc).toInt()) {
+                    val v = px[y * w + x]
+                    px[y * w + x] = rgba(((v and 255) * 0.45 + 200 * 0.55).toInt(), (((v shr 8) and 255) * 0.45 + 20 * 0.55).toInt(), (((v shr 16) and 255) * 0.45 + 30 * 0.55).toInt())
+                }
+                return px
+            }
+            val tag = "scale=$sc 빨간 막=$tint"
+            val z = ZoneFinder.find(scene(true), w, w, h)
+            assertNotNull(tag, z)
+            assertEquals("$tag l", 506f * sc, z!!.l, 4f * sc + 1)
+            assertEquals("$tag t", 1382f * sc, z.t, 4f * sc + 1)
+            assertEquals("$tag r", 776f * sc, z.r, 4f * sc + 1)
+            assertEquals("$tag b", 1763f * sc, z.b, 4f * sc + 1)
+            assertNull("$tag 네모 없음", ZoneFinder.find(scene(false), w, w, h))
+        }
+    }
+
+    /** 흰 네모를 알면: 원(공 올 자리)이 네모에서 공 하나 넘게 벗어난 공은 노란 원이어도 볼로 보고 치지 않는다. */
+    @Test
+    fun engineTakesBallOutsideZone() {
+        // 1번 공(200, 300)만 네모 밖(오른쪽 아래로 38px), 나머지는 네모 안
+        val zone = Zone(90f, 200f, 165f, 285f)
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, takeBalls = true, zone = zone).taps
+            assertEquals("fps=$fps taps=$taps", 2, taps.size)
+            assertEquals(0 * GHOST_CYC + 1.30, taps[0].at, 0.03)
+            assertEquals(2 * GHOST_CYC + 1.30, taps[1].at, 0.03)
+            // 볼 거르기를 끄면 다 친다
+            assertEquals("fps=$fps 볼 거르기 끔", 3, runGhostPitches(0.15, fps, takeBalls = false, zone = zone).taps.size)
+        }
+    }
+
+    /**
+     * 게임이 원을 띄우는 중에 한 공만 원을 못 봤으면, 궤적만으로 볼이라 거르지 않는다(원 있는 공들로 배운 크기가 그 공엔 안 맞을 수 있어서).
+     * 원이 아예 안 뜨면 궤적으로 거른다.
+     */
+    @Test
+    fun engineNoPathCallWhileCirclesShown() {
+        // 1번 공(200, 300)은 네모 오른쪽으로 50px 넘게 벗어난다(0번·2번은 네모 안)
+        val zone = Zone(90f, 200f, 150f, 285f)
+        for (fps in listOf(30.0, 60.0)) {
+            val shown = runGhostPitches(0.15, fps, takeBalls = true, zone = zone, noCircle = setOf(1)).taps
+            assertEquals("fps=$fps 원 뜨는 중 taps=$shown", 3, shown.size)
+            assertEquals(1 * GHOST_CYC + 1.30, shown[1].at, 0.08)
+            val none = runGhostPitches(0.15, fps, takeBalls = true, zone = zone, noCircle = setOf(0, 1, 2)).taps
+            assertEquals("fps=$fps 원 없음 taps=$none", 2, none.size)
+            assertEquals(0 * GHOST_CYC + 1.30, none[0].at, 0.08)
+            assertEquals(2 * GHOST_CYC + 1.30, none[1].at, 0.08)
+        }
+    }
+
+    /**
+     * 늘 같은 자리에 있는 초록 무늬(전광판의 'B' 글자 같은 것)는 초록 원이 아니다.
+     * 그것 때문에 '원이 아직 떠 있다(던지기 전)'로 착각해 못 치거나, 볼로 착각해 거르면 안 된다.
+     */
+    @Test
+    fun engineIgnoresBackgroundGreenBlob() {
+        for (fps in listOf(30.0, 60.0)) for (balls in listOf(false, true)) {
+            val taps = runGhostPitches(0.15, fps, takeBalls = balls, blob = true).taps
+            assertEquals("fps=$fps 볼 거르기=$balls taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) assertEquals("fps=$fps pitch $i", i * GHOST_CYC + 1.30, tp.at, 0.03)
+        }
     }
 
     companion object {

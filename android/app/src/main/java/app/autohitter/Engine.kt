@@ -21,7 +21,9 @@ data class EngineCfg(
     val useMarker: Boolean, val tapMarker: Boolean, val curve: Boolean,
     val offset: Double, val cooldown: Double,
     val unit: Float,          // 화면 짧은 변 길이(프레임 px). 거리 기준값을 이것에 비례해 잡는다.
-    val takeBalls: Boolean = false, // 볼 거르기: 초록 원(볼)이 뜬 공은 치지 않는다
+    val takeBalls: Boolean = false, // 볼 거르기: 초록 원(볼)이 뜨거나 흰 네모(스트라이크 존) 밖으로 가는 공은 치지 않는다
+    val zone: Zone? = null,         // 스트라이크 존(게임의 흰 네모). 있으면 볼 판정에 쓴다.
+    val markArea: IntArray? = null, // 노란/초록 원을 찾을 곳(x, y, 폭, 높이). 볼의 원은 네모 밖에 뜨므로 감지 영역보다 넓게. 없으면 감지 영역.
 )
 
 /**
@@ -46,10 +48,14 @@ class SizeMap(private val maxN: Int = 40) {
         dirty = true
     }
 
-    /** (x, y) 근처 기록의 가중 평균(가까운 기록이 없으면 전체 평균 쪽으로). 기록이 없으면 null. */
-    @Synchronized fun at(x: Double, y: Double): Double? {
+    /**
+     * (x, y) 근처 기록의 가중 평균(가까운 기록이 없으면 전체 평균 쪽으로). 기록이 없으면 null.
+     * prior(기본 크기)를 주면 전체 평균을 기록이 적을수록 prior 쪽으로 당긴다:
+     * 도착 크기는 자리마다 달라서, 기록 한두 개가 먼 자리(예: 아래쪽 큰 공) 것이면 다른 자리에는 안 맞는다.
+     */
+    @Synchronized fun at(x: Double, y: Double, prior: Double? = null): Double? {
         if (rs.isEmpty()) return null
-        val mean = rs.average()
+        val mean = if (prior != null) (rs.sum() + PRIOR_N * prior) / (rs.size + PRIOR_N) else rs.average()
         var sw = 0.3
         var sr = 0.3 * mean
         for (i in rs.indices) {
@@ -98,7 +104,11 @@ class SizeMap(private val maxN: Int = 40) {
         dirty = false
     }
 
-    companion object { const val BW = 0.06 }
+    companion object {
+        const val BW = 0.06
+        /** 기본 크기를 기록 몇 개만큼으로 칠지 */
+        const val PRIOR_N = 3.0
+    }
 }
 
 /**
@@ -237,6 +247,17 @@ class Engine {
     private var hintTs = -10.0
     private var mkSame = false              // 이번 프레임의 원이 지켜보던 원과 같은지
     private var markerOnTs = -10.0          // 표시 원이 마지막으로 화면에 떠 있던 시각(공을 던지기 전)
+    private var circleTs = -100.0           // 원(노랑/초록)이 뜬 공을 마지막으로 치거나 거른 시각
+    // 늘 같은 자리에 있는 노랑/초록 무늬(전광판의 B·S 글자 등)는 표시 원이 아니다.
+    // 표시 원이 떠 있는 시간(MARKER_MAX_SHOW)보다 오래 그대로 있거나, 표시 원이 뜨기 전부터 사라진 뒤까지 그대로 있으면
+    // 배경(pinned)으로 보고 빼고 찾는다.
+    private class Spot(var m: Marker, val first: Double, var last: Double) {
+        var pinned = false
+        fun age() = last - first
+        fun isStatic() = pinned || age() >= MARKER_MAX_SHOW
+    }
+    private val spots = ArrayList<Spot>()
+    private val staticMk = ArrayList<Marker>()
 
     // 구속: 진한 원(유령 공)이 사라진 순간 = 공을 던진 순간. 그때부터 도착까지 걸린 시간으로 구속을 잰다.
     val speeds = SpeedMap()
@@ -248,6 +269,8 @@ class Engine {
     private var followRel = -10.0           // 그 공을 던진 시각
     private var followUntil = 0.0
     var speedCorrection = true                                  // 구속별 보정을 쓸지(시험용으로 끌 수 있게)
+    var zonePathTol = ZONE_PATH_TOL                             // 원 없이 궤적으로 볼을 가를 때 여유(네모 폭에 대한 비율, 시험용으로 바꿀 수 있게)
+    var aimEarlySig = AIM_EARLY_SIG                             // 볼 판정용 자리를 얼마나 이르게 잡을지(시험용으로 바꿀 수 있게)
     @Volatile var speedInfo: String = ""; private set          // 마지막 공의 구속(화면 표시용)
     @Volatile var lastFlight = 0.0; private set                 // 마지막 공이 던진 뒤 도착까지 걸린 시간(초, 0 = 모름)
 
@@ -262,6 +285,8 @@ class Engine {
     var cands: List<Cand> = emptyList(); private set            // 이번 프레임의 공 후보
     var target: Marker? = null; private set                     // 지금 목표로 삼는 노란 원
     var lastTapTrack = ""; private set                          // 마지막으로 탭한 공의 궤적(문제 찾기용)
+    var aimX = Float.NaN; private set                           // 마지막으로 치거나 거른 공이 도착할 거라고 본 자리
+    var aimY = Float.NaN; private set
 
     fun reset() {
         det.reset()
@@ -275,6 +300,9 @@ class Engine {
         mkCand = null
         mkSame = false
         markerOnTs = -10.0
+        circleTs = -100.0
+        spots.clear()
+        staticMk.clear()
         releaseTs = -10.0
         follow = null
     }
@@ -333,13 +361,17 @@ class Engine {
             pitchInfo += " · 던지기 전이라 안 침"
             return null
         }
-        // 볼 거르기: 초록 원(볼)이 뜬 공은 치지 않고 그냥 보낸다.
-        if (c.useMarker && c.takeBalls && (g ?: h)?.green == true) {
-            pitchInfo += " · 볼(초록 원)이라 안 침"
+        aimX = plan.ax.toFloat()
+        aimY = plan.ay.toFloat()
+        // 볼 거르기: 초록 원(볼)이 뜨거나, 공이 올 자리가 흰 네모(스트라이크 존)에서 확실히 벗어나면 치지 않고 그냥 보낸다.
+        if ((g ?: h) != null) circleTs = ts
+        val ballWhy = ballReason(plan, g ?: h, c, ts)
+        if (ballWhy != null) {
+            pitchInfo += " · ${ballWhy}이라 안 침"
             coolUntil = max(max(at, now) + c.cooldown, plan.t + 0.3)
             coolPending = true
             lastTapTrack = cur.toString()
-            lastHow = "볼 거름"
+            lastHow = "볼 거름·$ballWhy"
             startFollow(cur, plan)
             ghostTs = -10.0
             hintTs = -10.0
@@ -375,9 +407,28 @@ class Engine {
 
     /** 노란 원을 찾아, 0.2초 넘게 같은 자리·크기로 있으면 목표로 기억한다. */
     private fun watchMarker(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, c: EngineCfg) {
-        val raw = det.findMarkers(px, stride, rx, ry, rw, rh, c.unit * 0.012f, max(rw, rh).toFloat())
-        rawMarker = raw
+        val ma = c.markArea
+        // 표시 원은 공 크기 이상이다. 흰 네모를 알면 그 크기에 맞춰 작은 글자·무늬를 거른다.
+        val z = c.zone
+        val minD = if (z != null) (z.w * 0.07f).coerceIn(c.unit * 0.012f, c.unit * 0.025f) else c.unit * 0.012f
+        val maxD = max(rw, rh).toFloat()
+        var raw = if (ma != null) det.findMarkers(px, stride, ma[0], ma[1], ma[2], ma[3], minD, maxD, staticMk)
+        else det.findMarkers(px, stride, rx, ry, rw, rh, minD, maxD, staticMk)
+        val blobs = det.markerBlobs
+        updateSpots(blobs, ts)
         val first = mkCand
+        // 지켜보던 원이 사라졌는데 그 원이 뜨기 전부터 있던 것이 남아 있으면, 그것은 표시 원이 아니라 배경 무늬다.
+        // 배경으로 정해 빼고 나면 '원이 사라짐(= 공을 던짐)'을 제대로 알아챈다.
+        val r0 = raw
+        if (r0 != null && first != null && ts - mkCandTs >= 0.2 && blobs.none { it.sameSpot(first) }) {
+            val before = mkCandTs - 0.1
+            if (spots.any { it.last == ts && it.first < before && it.m.sameSpot(r0) }) {
+                for (sp in spots) if (sp.last == ts && sp.first < before) sp.pinned = true
+                refreshStatic()
+                raw = null
+            }
+        }
+        rawMarker = raw
         if (raw == null) {
             // 자리 잡고 떠 있던 원이 사라졌다 = 공을 던졌다. 그 전부터 따라가던 것(투수 몸 등)은 공이 아니다.
             if (first != null && ts - mkCandTs >= 0.2 && ts - mkCandTs < MARKER_MAX_SHOW + 0.2) {
@@ -394,10 +445,11 @@ class Engine {
             abs(raw.r - first.r) < first.r * 0.08f
         mkSame = same
         if (!same) { mkCand = raw; mkCandTs = ts; return }
-        if (ts - mkCandTs < 0.2) return
+        // 0.2초 넘게 그대로 있어야 원으로 인정한다. 너무 오래 떠 있는 것은 표시 원이 아니다.
+        if (ts - mkCandTs < 0.2 || ts - mkCandTs >= MARKER_MAX_SHOW) return
         if (raw.solid) {
             // 노란 원은 공 크기쯤이라서, 배운 도착 크기(없으면 기본값)의 절반보다 작을 수 없다.
-            val expect = sizes.at(raw.x / c.unit.toDouble(), raw.y / c.unit.toDouble())?.times(c.unit) ?: (c.targetD / 2.0)
+            val expect = sizes.at(raw.x / c.unit.toDouble(), raw.y / c.unit.toDouble(), c.targetD / 2.0 / c.unit)?.times(c.unit) ?: (c.targetD / 2.0)
             if (raw.r < expect * 0.5) return
             ghost = raw
             ghostTs = ts
@@ -405,6 +457,25 @@ class Engine {
             hint = raw
             hintTs = ts
         }
+    }
+
+    /** 찾은 원 모양마다 얼마나 오래 같은 자리에 있었는지 기억해, 오래 그대로인 것(배경 무늬)을 staticMk에 모은다. */
+    private fun updateSpots(blobs: List<Marker>, ts: Double) {
+        for (b in blobs) {
+            val sp = spots.firstOrNull { it.m.sameSpot(b) }
+            if (sp != null) { sp.m = b; sp.last = ts } else if (spots.size < MAX_SPOTS) spots.add(Spot(b, ts, ts))
+        }
+        // 잠깐(가려지거나 한두 장 놓침) 안 보이는 것은 봐준다. 배경으로 정한 것은 1초 넘게 안 보이면 잊는다.
+        spots.removeAll { ts - it.last > (if (it.isStatic()) 1.0 else 0.3) }
+        refreshStatic()
+    }
+
+    private fun refreshStatic() {
+        staticMk.clear()
+        for (sp in spots) if (sp.isStatic()) staticMk.add(sp.m)
+        // 배경 무늬를 목표(진한 원·큰 원)로 기억하고 있었으면 잊는다.
+        ghost?.let { g -> if (staticMk.any { it.sameSpot(g) }) ghostTs = -10.0 }
+        hint?.let { h -> if (staticMk.any { it.sameSpot(h) }) hintTs = -10.0 }
     }
 
     /** 탭한(또는 볼이라 보낸) 공을 도착할 때까지 계속 따라가기 시작한다. */
@@ -483,9 +554,15 @@ class Engine {
 
     /**
      * t = 도착 시각(초, 구속 보정 후), why = 무엇으로 잡았는지, learn = 배울 값(x, y, 도착할 때 공 반지름, 노란 원 반지름),
-     * raw = 구속 보정 전 도착 시각, r = 도착할 때 공 반지름(따라가며 실제 도착을 잴 때 쓴다)
+     * raw = 구속 보정 전 도착 시각, r = 도착할 때 공 반지름(따라가며 실제 도착을 잴 때 쓴다),
+     * ax, ay = 지금 궤적으로 본 도착 자리(모르면 NaN),
+     * bx, by = 볼 판정용 자리: 도착 크기를 작게 잡은(= 조금 이른) 때의 자리. 공은 투수 손(네모 안)에서 바깥으로 퍼져 오므로
+     *          이 자리가 네모 밖이면 실제 도착 자리는 더 밖이다(도착 크기 짐작이 틀려도 스트라이크를 볼로 보지 않게).
      */
-    private class Plan(val t: Double, val why: String, val learn: DoubleArray? = null, val raw: Double = t, val r: Double = 0.0)
+    private class Plan(
+        val t: Double, val why: String, val learn: DoubleArray? = null, val raw: Double = t, val r: Double = 0.0,
+        val ax: Double = Double.NaN, val ay: Double = Double.NaN, val bx: Double = ax, val by: Double = ay,
+    )
 
     /**
      * 다가오는 공이 '도착'하는 시각.
@@ -518,7 +595,7 @@ class Engine {
         } else {
             val lx = cur.last()!!.x / u
             val ly = cur.last()!!.y / u
-            val guessS = p.sAtRadius((sizes.at(lx, ly) ?: (c.targetD / 2.0 / u)) * u)?.takeIf { it in -0.25..end }
+            val guessS = p.sAtRadius((sizes.at(lx, ly, c.targetD / 2.0 / u) ?: (c.targetD / 2.0 / u)) * u)?.takeIf { it in -0.25..end }
             ax = guessS?.let { p.x(it) } ?: cur.last()!!.x.toDouble()
             ay = guessS?.let { p.y(it) } ?: cur.last()!!.y.toDouble()
         }
@@ -527,7 +604,7 @@ class Engine {
         val rRef: Double
         val relSig: Double
         val sizeWhy: String
-        val learned = sizes.at(ax / u, ay / u)
+        val learned = sizes.at(ax / u, ay / u, c.targetD / 2.0 / u)
         val k = sizes.ratio()
         when {
             learned != null && sizes.near(ax / u, ay / u) > 0.5 -> { rRef = learned * u; relSig = 0.06; sizeWhy = "배운크기" }
@@ -606,7 +683,34 @@ class Engine {
         val corr = if (speedCorrection && fl in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) speeds.corr(fl) else 0.0
         val ms = (corr * 1000).toInt()
         val why2 = if (ms != 0) "$why·구속보정${if (ms > 0) "+" else ""}${ms}ms" else why
-        return Plan(raw - corr, why2, learn, raw, rRef)
+        // 볼 판정용 자리: 도착 크기를 믿을 만한 만큼 작게 잡은 때(배운 크기면 조금, 기본 크기면 많이)
+        val sCall = p.sAtRadius(rRef * (1 - aimEarlySig * relSig))?.coerceIn(-0.25, s) ?: s
+        return Plan(raw - corr, why2, learn, raw, rRef, p.x(s), p.y(s), p.x(sCall), p.y(sCall))
+    }
+
+    /**
+     * 볼이면 그 까닭, 아니면 null.
+     *  - 게임이 초록 원을 띄웠다(볼).
+     *  - 흰 네모(스트라이크 존)를 알면: 원(공 올 자리)이 네모에서 공 하나 넘게 벗어났다.
+     *    원이 없으면 궤적으로 본 '조금 이른 때의 자리'(bx, by)가 이미 네모에서 공 하나 + 조금 넘게 벗어났다
+     *    (도착 크기 짐작이 틀리거나 변화구가 마지막에 꺾여 들어와도 스트라이크를 거르지 않게 보수적으로 본다).
+     *    단, 게임이 원을 띄우는 중이면(최근 CIRCLE_ACTIVE초 안에 원이 뜬 공이 있었다) 원을 못 본 공은 궤적만으로 거르지 않는다.
+     *    원이 뜬 공들로 배운 도착 크기를 원 없는 공에 쓰면 크기를 너무 크게 잡아(= 도착 자리를 너무 바깥으로 잡아)
+     *    네모에 걸치는 스트라이크를 거르는 일이 시뮬레이션에서 나왔다.
+     * 공이 네모에 조금이라도 걸치면 스트라이크다.
+     */
+    private fun ballReason(plan: Plan, mk: Marker?, c: EngineCfg, ts: Double): String? {
+        if (!c.takeBalls) return null
+        if (c.useMarker && mk?.green == true) return "볼(초록 원)"
+        val z = c.zone ?: return null
+        val rArr = if (plan.r > 0) plan.r else c.targetD / 2.0
+        if (c.useMarker && mk != null) {
+            val tol = rArr * ZONE_MARK_TOL + (if (mk.solid) 0.0 else z.w * ZONE_HINT_TOL.toDouble())
+            return if (z.outside(mk.x, mk.y) > tol) "볼(원이 네모 밖)" else null
+        }
+        if (c.useMarker && ts - circleTs < CIRCLE_ACTIVE) return null
+        if (plan.bx.isNaN() || plan.by.isNaN()) return null
+        return if (z.outside(plan.bx.toFloat(), plan.by.toFloat()) > rArr + z.w * zonePathTol) "볼(네모 밖으로 감)" else null
     }
 
     /** 화면에서 지점에 도착하는 공(다가오지 않는 게임용) */
@@ -709,5 +813,20 @@ class Engine {
         const val MARKER_HOLD = 0.045
         /** 이보다 오래 계속 떠 있는 '원'은 표시 원이 아니라 배경(노란 광고판 등)이다 */
         const val MARKER_MAX_SHOW = 4.0
+        /** 한 번에 지켜볼 원 모양 자리 수 */
+        const val MAX_SPOTS = 24
+        /** 진한 원 가운데가 네모에서 (도착 공 반지름 × 이만큼) 넘게 벗어나면 볼 */
+        const val ZONE_MARK_TOL = 1.25
+        /** 큰 원(글자 원)은 가운데가 조금 어긋나 뜨므로 네모 폭 × 이만큼 더 봐준다 */
+        const val ZONE_HINT_TOL = 0.08f
+        /** 원이 뜬 공을 이만큼(초) 안에 봤으면 게임이 원을 띄우는 중으로 보고, 원을 못 본 공은 궤적만으로 거르지 않는다 */
+        const val CIRCLE_ACTIVE = 30.0
+        /**
+         * 원 없이 궤적으로만 볼 때: 볼 판정용 자리가 네모에서 (도착 공 반지름 + 네모 폭 × 이만큼) 넘게 벗어나야 볼.
+         * (시뮬레이션, 원이 안 뜰 때: 볼 172개 중 80개를 거르고 스트라이크 188개는 하나도 안 거름. 더 줄이면 늦게 꺾여 들어오는 변화구를 거름)
+         */
+        const val ZONE_PATH_TOL = 0.05f
+        /** 볼 판정용 자리를 잡을 때 도착 크기를 (1 - 이 값 × 크기 짐작의 불확실도)배로 작게 잡는다 */
+        const val AIM_EARLY_SIG = 1.0
     }
 }

@@ -85,6 +85,10 @@ class CaptureService : Service() {
     private val learnDet = Detector()
     private var learner = BallLearner(80.0)
     private var learnSeen = 0                            // 자동 인식 중 흰 공을 본 횟수
+    // 흰 네모(스트라이크 존) 찾기: 쉬는 동안(공·원이 안 보일 때) 가끔 화면 전체를 보고 찾는다.
+    @Volatile private var nextScanNs = 0L
+    private var zoneCand: Zone? = null                   // 한 번 찾았지만 아직 확인 안 된 네모(프레임 좌표)
+    private var zoneHits = 0
 
     private var guide: GuideView? = null
     private var panel: Panel? = null
@@ -170,8 +174,8 @@ class CaptureService : Service() {
         val (w, h) = realSize()
         screenW = w
         screenH = h
-        // 감지 영역을 정했으면 작은 공도 놓치지 않게 원본에 가까운 해상도로 본다.
-        val s = min(1f, (if (cfg.hasRegion()) 1440f else 540f) / min(w, h))
+        // 감지 영역을 정했으면(흰 네모를 찾았거나 직접 그렸으면) 작은 공도 놓치지 않게 원본에 가까운 해상도로 본다.
+        val s = min(1f, (if (region() != null) 1440f else 540f) / min(w, h))
         val nfw = max(2, (w * s).toInt() / 2 * 2)
         val nfh = max(2, (h * s).toInt() / 2 * 2)
         val r = ImageReader.newInstance(nfw, nfh, PixelFormat.RGBA_8888, 3)
@@ -206,16 +210,78 @@ class CaptureService : Service() {
         }, 300)
     }
 
+    /** 찾아 둔 흰 네모(스트라이크 존, 화면 좌표). 자동이 꺼져 있거나 이 화면 크기에서 아직 못 찾았으면 null. */
+    fun zone(): Zone? = if (cfg.autoZone) cfg.zoneFor(screenW, screenH) else null
+
+    /** 흰 네모를 찾는 중인지(자동인데 아직 못 찾음) */
+    fun scanningZone() = cfg.autoZone && zone() == null
+
+    /**
+     * 지금 쓰는 감지 영역(화면 좌표 l, t, r, b). 흰 네모를 찾았으면 그 둘레(네모에 걸치는 공까지 다 들어오게),
+     * 아니면 직접 그린 영역. 둘 다 없으면 null(화면 전체).
+     */
+    fun region(): IntArray? {
+        zone()?.let { z ->
+            val m = min(screenW, screenH) * Cfg.ZONE_MARGIN
+            return intArrayOf(
+                max(0f, z.l - m).toInt(), max(0f, z.t - m).toInt(),
+                min(screenW.toFloat(), z.r + m).toInt(), min(screenH.toFloat(), z.b + m).toInt(),
+            )
+        }
+        val c = cfg
+        return if (c.hasRegion()) intArrayOf(c.regL, c.regT, c.regR, c.regB) else null
+    }
+
     /** 감지 영역을 캡처 프레임 좌표로 (x, y, 폭, 높이). 영역이 없으면 화면 전체. */
     private fun frameRegion(w: Int, h: Int): IntArray {
-        val c = cfg
-        if (!c.hasRegion()) return intArrayOf(0, 0, w, h)
+        val r = region() ?: return intArrayOf(0, 0, w, h)
         val s = w.toFloat() / screenW
-        val rx = (c.regL * s).toInt().coerceIn(0, w - 1)
-        val ry = (c.regT * s).toInt().coerceIn(0, h - 1)
-        val rw = (c.regR * s).toInt().coerceIn(rx + 1, w) - rx
-        val rh = (c.regB * s).toInt().coerceIn(ry + 1, h) - ry
+        val rx = (r[0] * s).toInt().coerceIn(0, w - 1)
+        val ry = (r[1] * s).toInt().coerceIn(0, h - 1)
+        val rw = (r[2] * s).toInt().coerceIn(rx + 1, w) - rx
+        val rh = (r[3] * s).toInt().coerceIn(ry + 1, h) - ry
         return intArrayOf(rx, ry, rw, rh)
+    }
+
+    /** 흰 네모를 캡처 프레임 좌표로 */
+    private fun frameZone(w: Int): Zone? = zone()?.scale(w.toFloat() / screenW)
+
+    /** 화면 전체를 볼 차례인지: 흰 네모를 찾을 때가 됐고, 지금 공도 원도 안 보인다(투구 중에는 안 본다). */
+    private fun scanDue() = cfg.autoZone && !learning && System.nanoTime() >= nextScanNs && !engine.seen && !engine.markerSeen
+
+    /** 화면 전체에서 흰 네모(스트라이크 존)를 찾는다. 두 번 잇달아 같은 자리에서 찾으면 감지 영역으로 정한다. */
+    private fun scanZone(stride: Int, w: Int, h: Int) {
+        val now = System.nanoTime()
+        val z = ZoneFinder.find(px, stride, w, h)
+        val s = w.toFloat() / screenW
+        val cur = cfg.zoneFor(screenW, screenH)?.scale(s)
+        val tol = w * 0.015f
+        when {
+            // 못 찾음(다른 화면이거나 가려짐): 찾아 둔 게 있으면 그대로 쓴다.
+            z == null -> { zoneCand = null; zoneHits = 0; nextScanNs = now + (if (cur == null) 500L else 5_000L) * 1_000_000L }
+            cur != null && z.same(cur, tol) -> { zoneCand = null; zoneHits = 0; nextScanNs = now + 10_000L * 1_000_000L }
+            else -> {
+                if (zoneCand?.same(z, tol) == true) zoneHits++ else { zoneCand = z; zoneHits = 1 }
+                if (zoneHits < 2) { nextScanNs = now + 300L * 1_000_000L; return }
+                zoneCand = null; zoneHits = 0
+                nextScanNs = now + 10_000L * 1_000_000L
+                cfg.setZone(z.scale(1 / s), screenW, screenH)
+                cfg.save()
+                say("흰 네모(스트라이크 존)를 찾았어요 · 그 둘레를 감지 영역으로 정했어요", 4000)
+                onRegionChanged()
+            }
+        }
+    }
+
+    /** 흰 네모를 처음부터 다시 찾는다(자동으로 돌아간다). */
+    fun rescanZone() {
+        cfg.autoZone = true
+        cfg.setZone(null, 0, 0)
+        cfg.save()
+        zoneCand = null
+        zoneHits = 0
+        nextScanNs = 0L
+        onRegionChanged()
     }
 
     private fun onFrame(r: ImageReader) {
@@ -225,22 +291,28 @@ class CaptureService : Service() {
         val stride: Int
         val ts: Double
         val reg = frameRegion(w, h)
+        val ma = frameZone(w)?.markArea(w, h)
+        val scan = scanDue()
         try {
             val pl = img.planes[0]
             stride = pl.rowStride / pl.pixelStride
             val ib = pl.buffer.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
             val n = ib.remaining()
             if (px.size < n) px = IntArray(n)
-            if (pickAt != null || !cfg.hasRegion()) {
+            if (pickAt != null || scan || region() == null) {
                 ib.get(px, 0, n)
             } else {
-                // 감지 영역 줄만 복사한다(전체를 복사하는 것보다 훨씬 빨라서 초당 처리 장수가 늘어난다).
+                // 감지 영역(+ 원 찾는 곳) 줄만 복사한다(전체를 복사하는 것보다 훨씬 빨라서 초당 처리 장수가 늘어난다).
                 val (rx, ry, rw, rh) = reg
-                for (y in ry until ry + rh) {
-                    val o = y * stride + rx
-                    if (o + rw > n) break
+                val x0 = if (ma != null) min(rx, ma[0]) else rx
+                val y0 = if (ma != null) min(ry, ma[1]) else ry
+                val x1 = if (ma != null) max(rx + rw, ma[0] + ma[2]) else rx + rw
+                val y1 = if (ma != null) max(ry + rh, ma[1] + ma[3]) else ry + rh
+                for (y in y0 until y1) {
+                    val o = y * stride + x0
+                    if (o + (x1 - x0) > n) break
                     ib.position(o)
-                    ib.get(px, o, rw)
+                    ib.get(px, o, x1 - x0)
                 }
             }
             val now = System.nanoTime()
@@ -252,6 +324,7 @@ class CaptureService : Service() {
             img.close()
         }
         if (w != fw || h != fh) return
+        if (scan) scanZone(stride, w, h)
         process(stride, w, h, ts, reg)
     }
 
@@ -324,6 +397,7 @@ class CaptureService : Service() {
         }
         val maxD = if (c.maxD > 0) c.maxD * s else unit * 0.13f
         val (hx, hy) = hitPoint()
+        val z = frameZone(w)
         return EngineCfg(
             find = FindParams(mode, c.color, c.tol, c.motionThresh, max(3f, c.minD * s), maxD, moveOnly = c.moveOnly || learnWhite),
             sizeMode = c.sizeMode,
@@ -332,6 +406,7 @@ class CaptureService : Service() {
             useMarker = c.useMarker, tapMarker = c.tapMarker, curve = c.curve,
             offset = c.offset / 1000.0, cooldown = c.cooldown / 1000.0,
             unit = unit, takeBalls = c.takeBalls,
+            zone = z, markArea = z?.markArea(w, h),
         )
     }
 
@@ -401,7 +476,10 @@ class CaptureService : Service() {
 
     /** 감지 영역이 바뀌면 캡처 해상도를 다시 맞춘다. */
     fun onRegionChanged() {
-        main.post { if (projection != null) setupDisplay() }
+        main.post {
+            if (projection != null) setupDisplay()
+            panel?.refresh()
+        }
     }
 
     fun setActive(on: Boolean) {
@@ -455,12 +533,21 @@ class CaptureService : Service() {
         val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
         val date = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         val k = engine.sizes.ratio()?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "-"
+        val z = zone()
+        val area = when {
+            z != null -> "흰 네모 자동 (${z.l.toInt()},${z.t.toInt()})-(${z.r.toInt()},${z.b.toInt()})"
+            c.autoZone && c.hasRegion() -> "흰 네모 찾는 중 · 그동안 직접 그린 영역"
+            c.autoZone -> "흰 네모 찾는 중 · 그동안 화면 전체"
+            c.hasRegion() -> "직접 그린 영역"
+            else -> "화면 전체"
+        }
         return listOf(
             "공 자동 타격기 v$ver · $date",
             "${fps.toInt()}fps · 타이밍 ${c.offset}ms · 쉬는 시간 ${c.cooldown}ms · 볼 거르기 ${if (c.takeBalls) "켬" else "끔"} · 마지막 탭 기준: ${engine.lastHow.ifEmpty { "-" }}",
             "마지막 공: ${engine.pitchInfo.ifEmpty { "-" }}",
             "구속: ${engine.speedInfo.ifEmpty { "-" }} · 구속별 보정: ${engine.speeds.describe()}",
             "배운 도착 크기 ${engine.sizes.size}개 · 노란원 대비 ${k}배 · 화면 ${screenW}x$screenH · 캡처 ${fw}x$fh",
+            "감지 영역: $area",
             "초록=공으로 본 것  회색=공 후보  노랑=노란 원  보라=초록 원(볼)  주황+=목표  빨간 테두리=탭 순간",
         )
     }

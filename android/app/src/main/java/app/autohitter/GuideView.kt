@@ -94,8 +94,9 @@ class GuideView(private val svc: CaptureService) : View(svc) {
             val d = drag
             if (d != null) {
                 c.drawRect(d, regionPaint)
-            } else if (cfg.hasRegion()) {
-                c.drawRect(cfg.regL.toFloat(), cfg.regT.toFloat(), cfg.regR.toFloat(), cfg.regB.toFloat(), regionPaint)
+            } else if (!svc.scanningZone()) {
+                // 흰 네모를 찾는 동안에는 그리지 않는다(영역 선이 네모 선을 덮으면 캡처에서 네모를 못 찾는다).
+                svc.region()?.let { r -> c.drawRect(r[0].toFloat(), r[1].toFloat(), r[2].toFloat(), r[3].toFloat(), regionPaint) }
             }
             run {
                 val (x, y) = svc.hitPoint()
@@ -121,7 +122,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
             postInvalidateOnAnimation()
         }
         val msg = when (mode) {
-            REGION -> "공이 날아오는 부분을 끌어서 그리세요"
+            REGION -> "공이 날아오는 부분을 끌어서 그리세요 (흰 네모 자동은 꺼져요)"
             HIT -> "공을 칠 곳(탭할 곳)을 누르세요"
             COLOR -> "화면에 보이는 공을 누르세요"
             LEARN -> "공이 한 번 날아오게 해 주세요 (찾는 중…)"
@@ -154,6 +155,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
                     if (r != null && r.width() > 40 && r.height() > 40) {
                         cfg.regL = r.left.toInt(); cfg.regT = r.top.toInt()
                         cfg.regR = r.right.toInt(); cfg.regB = r.bottom.toInt()
+                        cfg.autoZone = false // 직접 그리면 그 영역을 쓴다(흰 네모 자동은 끔)
                         cfg.save()
                         svc.onRegionChanged()
                     }

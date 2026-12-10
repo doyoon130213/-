@@ -49,6 +49,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private lateinit var hitBtn: TextView
     private lateinit var learnBtn: TextView
     private lateinit var regionBtn: TextView
+    private lateinit var autoZoneBtn: TextView
     private lateinit var pickBtn: TextView
     private lateinit var timingTv: TextView
     private lateinit var swatch: View
@@ -284,6 +285,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         col.gap(6)
         regionBtn = btn("감지 영역", 12f) { edit(GuideView.REGION) }
         col.addView(regionBtn)
+        // 직접 그린 영역을 쓰는 중이면 흰 네모 자동으로 돌아가는 버튼
+        autoZoneBtn = btn("흰 네모(스트라이크 존)로 자동", 12f) { svc.rescanZone(); refresh() }
+        col.addView(autoZoneBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = p(6) })
 
         // 타이밍: 가장 자주 만지는 값이라 밖에 둔다.
         col.label("타이밍  (늦게 치면 +, 빨리 치면 −)")
@@ -295,7 +299,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         ))
         col.gap(4)
         // 볼 거르기: 게임이 볼일 때 공 올 자리를 초록 원으로 띄운다. 그 공은 치지 않고 보낸다.
-        col.toggle("볼 거르기 (초록 원이 뜨면 안 침)", { cfg.takeBalls }) { cfg.takeBalls = it }
+        col.toggle("볼 거르기 (초록 원·네모 밖이면 안 침)", { cfg.takeBalls }) { cfg.takeBalls = it }
         col.gap(4)
         col.addView(btn("📷 마지막 공 기록 저장", 12f) { svc.saveRecord() })
 
@@ -356,7 +360,8 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.gap(8)
         a.addView(rowOf(
             btn("영역 지우기", 12f) {
-                cfg.regL = -1; cfg.regT = -1; cfg.regR = -1; cfg.regB = -1; cfg.save(); svc.onRegionChanged(); refresh()
+                // 직접 그린 영역을 지우고 흰 네모를 다시 찾는다
+                cfg.regL = -1; cfg.regT = -1; cfg.regR = -1; cfg.regB = -1; svc.rescanZone(); refresh()
             },
             btn("지점 가운데로", 12f) {
                 cfg.hitX = -1f; cfg.hitY = -1f; cfg.save(); refresh()
@@ -400,11 +405,13 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     private fun nextStep(): Pair<String, Int> = when {
         svc.learning || svc.editMode() == GuideView.LEARN -> "공을 찾는 중… 공을 날아오게 하세요" to green
         TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
-        !cfg.hasRegion() -> "① '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
+        svc.scanningZone() && !cfg.hasRegion() -> "① 타격 화면을 띄워 주세요 · 흰 네모(스트라이크 존)를 찾아 감지 영역으로 정해요" to warn
+        !cfg.autoZone && !cfg.hasRegion() -> "① '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
         !cfg.ballSet && !cfg.motion -> "② '공 자동 인식'으로 공을 알려 주세요" to warn
         svc.tapFailed -> "탭을 못 보냈어요. 접근성 서비스를 확인하세요" to warn
         svc.fps in 1.0..14.0 -> "인식이 느려요(${svc.fps.toInt()}fps). 감지 영역을 작게 그려 보세요" to warn
         svc.active -> "작동 중 · 동그란 버튼을 누르면 멈춰요" to green
+        svc.scanningZone() -> "준비 완료! ▶ 시작 (흰 네모 찾는 중 · 그동안 그려 둔 영역을 써요)" to green
         else -> "준비 완료! ▶ 시작을 누르세요" to green
     }
 
@@ -414,7 +421,14 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val mode = svc.editMode()
         hitBtn.text = if (mode == GuideView.HIT) "취소" else if (cfg.hasHit()) "타격 지점 ✓" else "타격 지점\n(지금: 가운데)"
         learnBtn.text = if (svc.learning || mode == GuideView.LEARN) "인식 취소" else "공 자동 인식"
-        regionBtn.text = if (mode == GuideView.REGION) "취소" else if (cfg.hasRegion()) "감지 영역 ✓ (다시 그리기)" else "감지 영역"
+        regionBtn.text = when {
+            mode == GuideView.REGION -> "취소"
+            svc.zone() != null -> "감지 영역: 흰 네모 자동 ✓\n(누르면 직접 그리기)"
+            cfg.autoZone -> "감지 영역: 흰 네모 찾는 중…\n(누르면 직접 그리기)"
+            cfg.hasRegion() -> "감지 영역 ✓ (다시 그리기)"
+            else -> "감지 영역"
+        }
+        autoZoneBtn.visibility = if (cfg.autoZone) View.GONE else View.VISIBLE
         pickBtn.text = if (mode == GuideView.COLOR) "취소" else "공 직접 누르기"
         learnBtn.background = round(Color.TRANSPARENT, p(10), if (cfg.ballSet) green else line)
         startBtn.text = if (svc.active) "■ 정지" else "▶ 시작"
@@ -445,9 +459,10 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         if (panelView == null) return
         val st = if (svc.active) "● 작동 중" else "○ 대기"
         val mk = if (cfg.useMarker && svc.markerSeen) (if (svc.markerGreen) " · 초록원(볼)" else " · 노란원 ✓") else ""
+        val zn = if (!cfg.autoZone) "" else if (svc.zone() != null) " · 네모 ✓" else " · 네모 찾는 중"
         val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" } +
             svc.speedInfo.let { if (it.isEmpty()) "" else "\n$it" }
-        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
+        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk$zn · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
         if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
         val (msg, color) = nextStep()
         if (hintTv.text.toString() != msg) {

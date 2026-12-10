@@ -43,12 +43,18 @@ data class FindParams(
 /** 표시 원 색 */
 private const val YELLOW = 1
 private const val GREEN = 2
+/** 한 번에 기억할 원 모양 덩어리 수 */
+private const val MAX_BLOBS = 32
 
 /**
  * 노란 원. solid = 진한 원(공이 도착할 자리에 공 크기로 그린 유령 공), 아니면 자리만 알려 주는 큰 원.
  * green = 초록 원(게임이 '볼'일 때 초록색으로 띄운다).
  */
-data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean, val green: Boolean = false)
+data class Marker(val x: Float, val y: Float, val r: Float, val solid: Boolean, val green: Boolean = false) {
+    /** 같은 자리·같은 모양인지(늘 그 자리에 있는 배경 무늬를 알아보는 데 쓴다) */
+    fun sameSpot(o: Marker) = solid == o.solid && green == o.green &&
+        hypot(x - o.x, y - o.y) <= max(3f, r * 0.2f) && abs(r - o.r) <= max(2f, r * 0.2f)
+}
 
 /** 공 후보: 위치·크기(짧은 지름 기준), 픽셀 수, 확실한 부분 비율, 길쭉함, 공다움 점수 */
 data class Cand(val ball: Ball, val count: Int, val seedFrac: Float, val elong: Float, val score: Float)
@@ -162,8 +168,11 @@ class Detector {
      *  - 진한 노란 원(solid): 공이 도착할 자리에 '공 크기 그대로' 그려진 유령 공. 반지름은 진한 부분 넓이로 잰다.
      *  - 반투명한 큰 원(가운데 '4FB' 같은 구종 글자): 자리만 알려 준다.
      * 진한 원이 있으면 그것을, 없으면 가장 큰 원을 돌려준다.
+     * skip과 같은 자리·모양인 것(늘 떠 있는 배경 무늬)은 고르지 않는다. 찾은 원 모양은 전부 [markerBlobs]에 담긴다.
      */
-    fun findMarkers(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float): Marker? {
+    fun findMarkers(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, minD: Float, maxD: Float,
+                    skip: List<Marker> = emptyList()): Marker? {
+        markerBlobs.clear()
         val n = rw * rh
         if (mask.size < n) { mask = ByteArray(n); queue = IntArray(n) }
         var m = 0
@@ -228,18 +237,19 @@ class Detector {
             val cx = rx + sx.toFloat() / cnt
             val cy = ry + sy.toFloat() / cnt
             val solid = cores >= cnt * 0.5f && cores >= bw * bh * 0.45f
+            val mk = if (solid) Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green)
+            else Marker(cx, cy, (bw + bh) / 4f, false, green)
+            if (markerBlobs.size < MAX_BLOBS) markerBlobs.add(mk)
+            if (skip.any { it.sameSpot(mk) }) continue
             if (solid) {
-                if (cores > bestSolidN) {
-                    bestSolidN = cores
-                    bestSolid = Marker(cx, cy, kotlin.math.sqrt(cores / Math.PI).toFloat(), true, green)
-                }
-            } else if (cnt > bestAnyN) {
-                bestAnyN = cnt
-                bestAny = Marker(cx, cy, (bw + bh) / 4f, false, green)
-            }
+                if (cores > bestSolidN) { bestSolidN = cores; bestSolid = mk }
+            } else if (cnt > bestAnyN) { bestAnyN = cnt; bestAny = mk }
         }
         return bestSolid ?: bestAny
     }
+
+    /** 마지막 [findMarkers]에서 찾은 원 모양 덩어리 전부(skip으로 뺀 것 포함) */
+    val markerBlobs = ArrayList<Marker>()
 
     /**
      * 표시 원의 색: 노랑(색상 약 30~75도) 또는 초록(약 75~165도, 진한 초록).
@@ -433,6 +443,185 @@ class Detector {
                 bestScore = score
                 best = b
             }
+        }
+        return best
+    }
+}
+
+/** 스트라이크 존(게임의 흰 네모). 좌표는 선 한가운데. */
+data class Zone(val l: Float, val t: Float, val r: Float, val b: Float) {
+    val w get() = r - l
+    val h get() = b - t
+    /** 점이 네모 밖으로 얼마나 나가 있는지(px). 네모 안이면 0 */
+    fun outside(x: Float, y: Float): Float = hypot(max(0f, max(l - x, x - r)), max(0f, max(t - y, y - b)))
+    fun grow(mx: Float, my: Float = mx) = Zone(l - mx, t - my, r + mx, b + my)
+    fun scale(s: Float) = Zone(l * s, t * s, r * s, b * s)
+    fun same(o: Zone, tol: Float) = abs(l - o.l) <= tol && abs(t - o.t) <= tol && abs(r - o.r) <= tol && abs(b - o.b) <= tol
+
+    /**
+     * 노란/초록 원을 찾을 곳(x, y, 폭, 높이): 네모 둘레를 넓게 잡는다(볼은 원이 네모 밖에 뜬다).
+     * 화면(w×h) 안으로 자른다. 남는 게 없으면 null.
+     */
+    fun markArea(w: Int, h: Int): IntArray? {
+        val g = grow(this.w * MARK_GROW_X, this.h * MARK_GROW_Y)
+        val x0 = max(0, g.l.toInt()); val y0 = max(0, g.t.toInt())
+        val x1 = min(w, g.r.toInt()); val y1 = min(h, g.b.toInt())
+        return if (x1 > x0 && y1 > y0) intArrayOf(x0, y0, x1 - x0, y1 - y0) else null
+    }
+
+    companion object {
+        /** 원 찾는 곳: 네모 폭의 절반, 높이의 30%만큼 바깥까지 */
+        const val MARK_GROW_X = 0.5f
+        const val MARK_GROW_Y = 0.3f
+    }
+}
+
+/**
+ * 화면에서 스트라이크 존(가는 흰 선 네 개로 그린 세로로 긴 네모)을 찾는다.
+ * 1) 줄마다 위아래보다 밝은 '가는 흰 가로선'을 찾고 2) 폭이 맞는 위·아래 가로선 짝마다
+ * 3) 양 끝을 잇는 '가는 흰 세로선'이 대부분 이어지는지 본다. 가장 또렷한 네모를 돌려준다.
+ * (넓은 흰 덩어리 = 유니폼 등은 양옆도 밝아서 '가는 선'으로 잡히지 않는다)
+ */
+object ZoneFinder {
+    private const val MIN_LUM = 115
+    private const val MAX_SAT = 70
+    private const val CONTRAST = 38
+    /** 화면이 (빨간 반투명 막 등으로) 물들면 흰 선도 같은 색을 띤다: 채도가 이만큼까지면, R·G·B가 모두 양옆보다 TINT_STEP 넘게 밝을 때 흰 선 */
+    private const val MAX_SAT_TINT = 110
+    private const val TINT_STEP = 25
+
+    private fun lum(v: Int) = ((v and 255) + 2 * ((v shr 8) and 255) + ((v shr 16) and 255)) shr 2
+
+    /** i가 양쪽(±off)보다 밝은 흰 선 위의 점인지 */
+    private fun ridge(px: IntArray, i: Int, off: Int): Boolean {
+        val v = px[i]
+        val r = v and 255; val g = (v shr 8) and 255; val b = (v shr 16) and 255
+        val l = (r + 2 * g + b) shr 2
+        if (l < MIN_LUM) return false
+        val a = px[i - off]; val c = px[i + off]
+        if (l - lum(a) < CONTRAST || l - lum(c) < CONTRAST) return false
+        val sat = max(r, max(g, b)) - min(r, min(g, b))
+        if (sat <= MAX_SAT) return true
+        return sat <= MAX_SAT_TINT && whiter(r, g, b, a) && whiter(r, g, b, c)
+    }
+
+    /** (r, g, b)가 o보다 R·G·B 모두 밝은지(흰 선이 색 막 위에 겹친 모양) */
+    private fun whiter(r: Int, g: Int, b: Int, o: Int) =
+        r - (o and 255) >= TINT_STEP && g - ((o shr 8) and 255) >= TINT_STEP && b - ((o shr 16) and 255) >= TINT_STEP
+
+    private class Line(val y: Int, val x0: Int, val x1: Int, val n: Int)
+
+    /**
+     * y0~y1 사이에서 x가 lo~hi 안에 있는 '가는 흰 세로선'을 찾는다(살짝 기울어도 됨).
+     * [이어진 비율, 위끝 x, 아래끝 x] 또는 못 찾으면 null.
+     */
+    private fun side(px: IntArray, stride: Int, w: Int, d: Int, y0: Int, y1: Int, lo0: Int, hi0: Int): FloatArray? {
+        val lo = max(d, lo0); val hi = min(w - d - 1, hi0)
+        val nb = hi - lo + 1
+        val ya = y0 + 2 * d; val yb = y1 - 2 * d
+        val rows = yb - ya
+        if (nb < 3 || rows < 12) return null
+        val hit = BooleanArray(rows * nb)
+        for (r in 0 until rows) {
+            val base = (ya + r) * stride
+            for (k in 0 until nb) hit[r * nb + k] = ridge(px, base + lo + k, d)
+        }
+        // 위·아래 1/4에서 가장 자주 나오는 x
+        val q = rows / 4
+        fun mode(r0: Int, r1: Int): Int {
+            val hc = IntArray(nb)
+            for (r in r0 until r1) for (k in 0 until nb) if (hit[r * nb + k]) hc[k]++
+            var bk = -1; var bv = 0
+            for (k in 0 until nb) {
+                val v = hc[k] + (if (k > 0) hc[k - 1] else 0) + (if (k < nb - 1) hc[k + 1] else 0)
+                if (v > bv) { bv = v; bk = k }
+            }
+            return bk
+        }
+        val kt = mode(0, q); val kb = mode(rows - q, rows)
+        if (kt < 0 || kb < 0) return null
+        val rt = q / 2f; val rbm = rows - q / 2f
+        val tl = 1 + d / 2
+        var n = 0
+        for (r in 0 until rows) {
+            val xe = Math.round(kt + (kb - kt) * (r - rt) / (rbm - rt))
+            for (k in max(0, xe - tl)..min(nb - 1, xe + tl)) if (hit[r * nb + k]) { n++; break }
+        }
+        // 위·아래 가로선 높이에서의 x
+        val xTop = lo + kt + (kb - kt) * (y0 - (ya + rt)) / (rbm - rt)
+        val xBot = lo + kt + (kb - kt) * (y1 - (ya + rt)) / (rbm - rt)
+        return floatArrayOf(n.toFloat() / rows, xTop, xBot)
+    }
+
+    fun find(px: IntArray, stride: Int, w: Int, h: Int, debug: ((String) -> Unit)? = null): Zone? {
+        val short = min(w, h)
+        val d = max(2, Math.round(short * 0.004f))
+        val gap = max(2, Math.round(w * 0.006f))
+        val minSeg = max(6, Math.round(w * 0.04f))
+        val joinGap = Math.round(w * 0.08f)
+        val minLine = w * 0.11f
+        // 1) 가로선 후보
+        val cand = ArrayList<Line>()
+        val segs = ArrayList<IntArray>()
+        for (y in max(d, (h * 0.2f).toInt()) until h - d) {
+            val row = y * stride
+            val off = stride * d
+            segs.clear()
+            var start = -1; var last = -10
+            for (x in 0 until w) {
+                if (!ridge(px, row + x, off)) continue
+                if (start >= 0 && x - last > gap) {
+                    if (last - start + 1 >= minSeg) segs.add(intArrayOf(start, last))
+                    start = x
+                } else if (start < 0) start = x
+                last = x
+            }
+            if (start >= 0 && last - start + 1 >= minSeg) segs.add(intArrayOf(start, last))
+            // 가려진 곳(투수 발, 표시 원)을 건너 이어 붙인다
+            var i = 0
+            while (i < segs.size) {
+                var j = i
+                var n = segs[i][1] - segs[i][0] + 1
+                while (j + 1 < segs.size && segs[j + 1][0] - segs[j][1] <= joinGap) { j++; n += segs[j][1] - segs[j][0] + 1 }
+                val x0 = segs[i][0]; val x1 = segs[j][1]
+                if (x1 - x0 + 1 >= minLine && n >= (x1 - x0 + 1) * 0.6f) cand.add(Line(y, x0, x1, n))
+                i = j + 1
+            }
+        }
+        debug?.invoke("가로선 후보 ${cand.size}줄")
+        if (cand.size < 2) return null
+        // 같은 선이 몇 줄 두께로 잡힌 것은 가장 또렷한 줄 하나만
+        cand.sortByDescending { it.n }
+        val lines = ArrayList<Line>()
+        for (c in cand) {
+            if (lines.any { abs(it.y - c.y) <= 2 * d + 1 && min(it.x1, c.x1) - max(it.x0, c.x0) > 0 }) continue
+            lines.add(c)
+            if (lines.size >= 40) break
+        }
+        debug?.invoke("가로선: " + lines.joinToString(" ") { "y${it.y}[${it.x0}-${it.x1} n${it.n}]" })
+        // 2) 위·아래 가로선 짝: 가로로 대부분 겹치고, 세로로 긴 네모가 되는 것
+        var best: Zone? = null
+        var bestScore = 0f
+        for (a in lines) for (b in lines) {
+            if (b.y <= a.y) continue
+            val wa = (a.x1 - a.x0).toFloat(); val wb = (b.x1 - b.x0).toFloat()
+            val ww = max(wa, wb)
+            if (ww < w * 0.1f || ww > w * 0.6f) continue
+            if (min(a.x1, b.x1) - max(a.x0, b.x0) < 0.75f * ww) continue
+            val hh = (b.y - a.y).toFloat()
+            if (hh < ww * 0.8f || hh > ww * 2.4f) continue
+            // 3) 양옆 세로선(살짝 기울어도 된다)
+            val tol = max(3 * d, Math.round(ww * 0.08f))
+            val left = side(px, stride, w, d, a.y, b.y, min(a.x0, b.x0) - tol, max(a.x0, b.x0) + tol) ?: continue
+            val right = side(px, stride, w, d, a.y, b.y, min(a.x1, b.x1) - tol, max(a.x1, b.x1) + tol) ?: continue
+            debug?.invoke("짝 y${a.y}-y${b.y} [${a.x0}-${a.x1}]/[${b.x0}-${b.x1}] 왼쪽 %.2f 오른쪽 %.2f".format(left[0], right[0]))
+            if (left[0] < 0.6f || right[0] < 0.6f) continue
+            val l = min(left[1], left[2]); val r = max(right[1], right[2])
+            if (r - l < ww * 0.8f) continue
+            val score = left[0] + right[0] + (a.n + b.n) / (2 * ww)
+            if (score <= bestScore) continue
+            bestScore = score
+            best = Zone(l, a.y.toFloat(), r, b.y.toFloat())
         }
         return best
     }

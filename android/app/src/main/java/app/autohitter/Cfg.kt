@@ -9,6 +9,8 @@ class Cfg(ctx: Context) {
         const val AUTO_TARGET = 0.06f
         /** 기본 타이밍: 공이 도착하기 150ms 전에 누른다(게임은 스윙 시간만큼 미리 눌러야 맞는다. 사용자 확인 값) */
         const val DEFAULT_OFFSET = 150
+        /** 흰 네모(스트라이크 존) 둘레로 감지 영역을 잡을 때 여유 = 화면 짧은 변의 7% (네모에 걸치는 공이 다 들어오게) */
+        const val ZONE_MARGIN = 0.07f
     }
 
     private val sp = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -17,6 +19,15 @@ class Cfg(ctx: Context) {
     @Volatile var regT = sp.getInt("regT", -1)
     @Volatile var regR = sp.getInt("regR", -1)
     @Volatile var regB = sp.getInt("regB", -1)
+    /** 감지 영역을 게임의 흰 네모(스트라이크 존)로 자동으로 정할지. 직접 그리면 꺼진다. */
+    @Volatile var autoZone = sp.getBoolean("autoZone", true)
+    // 찾은 흰 네모(화면 좌표)와 그때 화면 크기(화면 크기가 바뀌면 다시 찾는다)
+    @Volatile var zoneL = sp.getInt("zoneL", -1)
+    @Volatile var zoneT = sp.getInt("zoneT", -1)
+    @Volatile var zoneR = sp.getInt("zoneR", -1)
+    @Volatile var zoneB = sp.getInt("zoneB", -1)
+    @Volatile var zoneSW = sp.getInt("zoneSW", 0)
+    @Volatile var zoneSH = sp.getInt("zoneSH", 0)
     @Volatile var hitX = sp.getFloat("hitX", -1f)
     @Volatile var hitY = sp.getFloat("hitY", -1f)
     @Volatile var motion = sp.getBoolean("motion", false)
@@ -77,14 +88,33 @@ class Cfg(ctx: Context) {
             sp.edit().putInt("ver", 7).apply()
             save()
         }
+        // 1.9 업데이트: 감지 영역은 흰 네모(스트라이크 존)로 자동으로 정한다(직접 그린 영역은 네모를 못 찾을 때 쓴다).
+        if (sp.getInt("ver", 0) < 8) {
+            autoZone = true
+            sp.edit().putInt("ver", 8).apply()
+            save()
+        }
     }
 
     fun hasRegion() = regL >= 0 && regR > regL && regB > regT
     fun hasHit() = hitX >= 0f && hitY >= 0f
 
+    /** 이 화면 크기에서 찾아 둔 흰 네모(화면 좌표). 없으면 null. */
+    fun zoneFor(sw: Int, sh: Int): Zone? =
+        if (zoneL >= 0 && zoneR > zoneL && zoneB > zoneT && zoneSW == sw && zoneSH == sh)
+            Zone(zoneL.toFloat(), zoneT.toFloat(), zoneR.toFloat(), zoneB.toFloat()) else null
+
+    fun setZone(z: Zone?, sw: Int, sh: Int) {
+        zoneL = z?.l?.toInt() ?: -1; zoneT = z?.t?.toInt() ?: -1
+        zoneR = z?.r?.let { kotlin.math.ceil(it).toInt() } ?: -1; zoneB = z?.b?.let { kotlin.math.ceil(it).toInt() } ?: -1
+        zoneSW = sw; zoneSH = sh
+    }
+
     fun save() {
         sp.edit()
             .putInt("regL", regL).putInt("regT", regT).putInt("regR", regR).putInt("regB", regB)
+            .putBoolean("autoZone", autoZone).putInt("zoneL", zoneL).putInt("zoneT", zoneT).putInt("zoneR", zoneR).putInt("zoneB", zoneB)
+            .putInt("zoneSW", zoneSW).putInt("zoneSH", zoneSH)
             .putFloat("hitX", hitX).putFloat("hitY", hitY)
             .putBoolean("motion", motion).putInt("color", color).putInt("tol", tol)
             .putInt("motionThresh", motionThresh).putInt("minD", minD).putInt("maxD", maxD)
