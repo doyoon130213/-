@@ -736,6 +736,15 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     /** 궤적을 처음부터 다시 시작한 횟수 */
     var resets = 0
         private set
+    /** 처음 본 때·자리·크기(궤적을 새로 시작하면 다시 잡는다): 공이 어디서 나왔는지 볼 때 쓴다 */
+    var bornT = 0.0
+        private set
+    var bornX = 0.0
+        private set
+    var bornY = 0.0
+        private set
+    var bornR = 0.0
+        private set
 
     fun reset() {
         if (ts.isNotEmpty()) resets++
@@ -765,6 +774,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             val step = hypot(xs.last() - xs[xs.size - 2], ys.last() - ys[ys.size - 2])
             if (err > max(5.0 * b.r, 2 * step + 20)) reset()
         }
+        if (ts.isEmpty()) { bornT = t; bornX = b.x.toDouble(); bornY = b.y.toDouble(); bornR = b.r.toDouble() }
         ts.addLast(t); xs.addLast(b.x.toDouble()); ys.addLast(b.y.toDouble()); rs.addLast(b.r.toDouble()); areas.addLast(b.a.toDouble())
         if (ts.size > keep) {
             ts.removeFirst(); xs.removeFirst(); ys.removeFirst(); rs.removeFirst(); areas.removeFirst()

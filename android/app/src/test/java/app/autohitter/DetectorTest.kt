@@ -390,7 +390,7 @@ class DetectorTest {
         green: Set<Int> = emptySet(), takeBalls: Boolean = false, fake: Boolean = false, after: Double = -1.0,
         zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(), noBall: Set<Int> = emptySet(),
         clutter: Int = 0, ballColor: ((Double) -> Int)? = null, redTint: Boolean = false, blobAtArrival: Boolean = false,
-        blobGrow: Double = 0.12,
+        blobGrow: Double = 0.12, decel: Double = 0.0, flight: Double = 0.45, rounds: Int = 1, bodyFrom: Int = -1,
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
@@ -405,10 +405,10 @@ class DetectorTest {
         val flights = ArrayList<Double>()
         var t = 0.0
         var lastK = 0
-        while (t < GHOST_CYC * GHOST_PITCHES.size) {
+        while (t < GHOST_CYC * GHOST_PITCHES.size * rounds) {
             val k = (t / GHOST_CYC).toInt()
             if (k != lastK) { flights.add(eng.lastFlight); lastK = k }
-            val (ax, ay, ar) = GHOST_PITCHES[k]
+            val (ax, ay, ar) = GHOST_PITCHES[k % GHOST_PITCHES.size]
             val lt = t - k * GHOST_CYC
             val px = IntArray(w * h) { 0xFF302820.toInt() }
             fun disk(cx: Double, cy: Double, r: Double, c: Int) {
@@ -443,10 +443,17 @@ class DetectorTest {
                 val cr = Random((t * 1000).toLong())
                 for (q in 0 until clutter) disk(90.0 + cr.nextDouble() * 120, 60.0 + cr.nextDouble() * 120, 2.0 + cr.nextDouble() * 1.5, 0xFFFAFAFA.toInt())
             }
-            // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
-            val s = (lt - 1.0) / 0.45
+            // 던진 뒤(1.12초부터) 공이 도착할 자리 바로 옆에서 투수 몸 같은 하얀 것이 생겨 0.15초 동안 공처럼 커지다가 그대로 있다
+            // (bodyFrom번째 공부터). 느린 공은 이때 아직 멀리 작게 있다.
+            if (bodyFrom >= 0 && k >= bodyFrom && lt in 1.12..(1.0 + flight)) {
+                val q = ((lt - 1.12) / 0.15).coerceAtMost(1.0)
+                disk(ax + ar * 0.8, ay + ar * 0.2, ar / (5.0 - (5.0 - 1 / 0.45) * q), 0xFFFAFAFA.toInt())
+            }
+            // 공: 1.0초에 (150, 120)에서 출발해 1.0 + flight초에 (ax, ay)에 반지름 ar로 도착(원근).
+            // decel: 날아오며 느려지는 정도(처음 빠르기 1 + decel, 도착할 때 1 - decel. 변화구)
+            val s = (lt - 1.0) / flight
             if (s >= 0 && k !in noBall) {
-                val z = 7.0 - 6.0 * s
+                val z = 7.0 - 6.0 * s * (1 + decel * (1 - s))
                 if (z > 0.6) {
                     val x0 = 150.0; val y0 = 120.0
                     val f = (7.0 / z - 1) / 6.0
@@ -599,6 +606,54 @@ class DetectorTest {
         }
     }
 
+    /**
+     * 느린 변화구(던진 뒤 0.85초에 도착, 날아오며 조금 느려지고 옆으로 꺾임)도 제때 친다.
+     */
+    @Test
+    fun engineHitsSlowBreakingBall() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, flight = 0.85, decel = 0.12, breakX = 30.0).taps
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.85 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 느린 공이 아직 멀리 작게 있을 때, 도착 자리 바로 옆에서 투수 몸 같은 하얀 것이 공처럼 커진다.
+     * 공은 투수 손(처음 공들로 배운 자리)에서 작게 나오므로, 손에서 먼 곳에 작게 생긴 것은 공이 아니다.
+     * (시뮬레이션에서 느린 커브일 때 이런 것을 공으로 보고 0.3~0.5초 일찍 친 일이 있었다)
+     * 처음 세 공으로 손 자리를 배운 뒤, 다음 세 공에 하얀 것이 나온다.
+     */
+    @Test
+    fun engineIgnoresBodyBlobWhileSlowBallFar() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, flight = 0.85, rounds = 2, bodyFrom = GHOST_PITCHES.size).taps
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size * 2, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.85 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 노란 원을 못 본 공(던진 때를 모름)에서도 투수 손 자리를 배운다: 처음 보였을 때 도착 크기의 1/5도 안 되게 작았으면 손 가까이다.
+     * 처음 세 공은 원이 없고, 다음 세 공(원 있음)에서 느린 공이 멀리 있을 때 도착 자리 옆에 투수 몸 같은 하얀 것이 공처럼 커진다.
+     */
+    @Test
+    fun engineLearnsHandWithoutCircle() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, flight = 0.85, rounds = 2, bodyFrom = GHOST_PITCHES.size, noCircle = setOf(0, 1, 2)).taps
+            val late = taps.filter { it.at > GHOST_CYC * GHOST_PITCHES.size }
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, late.size)
+            for ((j, tp) in late.withIndex()) {
+                val i = GHOST_PITCHES.size + j
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.85 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
     /** 볼 거르기: 초록 원이 뜬 공은 치지 않는다(끄면 친다). */
     @Test
     fun engineSkipsGreenBalls() {
@@ -675,6 +730,27 @@ class DetectorTest {
             for ((i, f) in run.flights.withIndex()) assertEquals("fps=$fps pitch $i", 0.45, f, 0.03)
             assertEquals("fps=$fps", GHOST_PITCHES.size, run.eng.speeds.size)
             assertTrue(run.eng.speedInfo, run.eng.speedInfo.contains("km/h"))
+        }
+    }
+
+    /**
+     * 구속 보정은 칠 때 '탭할 때 예상한 비행 시간'으로 찾으므로, 배울 때도 같은 값으로 배운다.
+     * 날아오며 느려지는 공(변화구)은 예상 도착이 일러 예상 비행 시간이 실제보다 짧다. 실제 비행 시간으로 배우면
+     * 칠 때는 빠른 공으로 보여 빠른 공의 보정을 받아 오히려 더 일찍 쳤다(시뮬레이션에서 구속 보정을 켜면 변화구가 더 일찍 맞음).
+     */
+    @Test
+    fun speedMapLearnsAtPlannedFlight() {
+        for (fps in listOf(30.0, 60.0)) {
+            val run = runGhostPitches(0.15, fps, decel = 0.3, flight = 0.6)
+            val pairs = run.eng.speeds.encode().split(';').map { p -> p.split(',').map { it.toDouble() } }
+            assertEquals("fps=$fps", GHOST_PITCHES.size, pairs.size)
+            for ((i, fe) in pairs.withIndex()) {
+                val (f, e) = fe
+                assertTrue("fps=$fps pitch $i: 느려지는 공은 예상보다 늦게 온다(e=$e)", e < -0.005)
+                // 실제 비행 시간: 도착 크기(노란 원 × 1.25)가 되는 때까지라서 0.6초보다 조금 길다
+                assertEquals("fps=$fps pitch $i: 실제 비행 시간 ${run.flights[i]}", 0.62, run.flights[i], 0.04)
+                assertEquals("fps=$fps pitch $i: 배운 비행 시간 = 예상 비행 시간(실제 + 예상 - 실제)", run.flights[i] + e, f, 0.002)
+            }
         }
     }
 

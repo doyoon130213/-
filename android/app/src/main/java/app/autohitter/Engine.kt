@@ -262,6 +262,13 @@ class Engine {
     // 구속: 진한 원(유령 공)이 사라진 순간 = 공을 던진 순간. 그때부터 도착까지 걸린 시간으로 구속을 잰다.
     val speeds = SpeedMap()
     private var releaseTs = -10.0
+    // 공이 나오는 자리(투수 손): 친 공 가운데 도착까지 따라가 확인한 공이 처음 보인 자리를 모은다(앱을 켤 때마다 새로 배운다).
+    private val relXs = ArrayList<Double>()
+    private val relYs = ArrayList<Double>()
+    private var originBlocked = false   // 이번 공에서 '나온 자리가 맞지 않아' 공이 아니라고 본 궤적이 있었다
+    private var originStrikes = 0       // 그러고도 못 친 공이 이어진 수(손 자리가 바뀌었을 수 있다)
+    private var tappedSinceRelease = false
+    private var unitNow = 1000.0        // 화면 짧은 변(px): 이번 프레임 설정값
     // 탭한 뒤에도 그 공을 도착할 때까지 따라가 실제 도착 시각을 잰다(구속별 예측 오차를 배우려고).
     private var follow: Tracker? = null
     private var followRef = 0.0             // 그 공의 도착 크기(반지름)
@@ -315,6 +322,7 @@ class Engine {
             if (d > 0 && d < 0.5) frameDt = frameDt * 0.9 + d * 0.1
         }
         lastTs = ts
+        unitNow = c.unit.toDouble()
 
         if (c.useMarker) watchMarker(px, stride, rx, ry, rw, rh, ts, c) else rawMarker = null
         // 진한 원은 공을 던질 때 사라지고 공은 1초 안에 도착하므로 1.5초까지만, 큰 원은 3초까지 쓴다.
@@ -375,6 +383,7 @@ class Engine {
             coolPending = true
             lastTapTrack = cur.toString()
             lastHow = "볼 거름·$ballWhy"
+            tappedSinceRelease = true
             skipTs = ts
             startFollow(cur, plan)
             ghostTs = -10.0
@@ -406,6 +415,7 @@ class Engine {
         hintTs = -10.0
         tracks.clear()
         best = null
+        tappedSinceRelease = true
         return TapPlan(max(at, now), hx, hy, plan.why)
     }
 
@@ -438,7 +448,16 @@ class Engine {
             if (first != null && ts - mkCandTs >= 0.2 && ts - mkCandTs < MARKER_MAX_SHOW + 0.2) {
                 tracks.clear(); best = null
                 // 진한 원(유령 공)은 공을 던지는 순간 사라진다(앞 장과 이번 장 사이). 큰 원은 그보다 먼저 사라지므로 쓰지 않는다.
-                if (first.solid) releaseTs = ts - frameDt * 0.5
+                if (first.solid) {
+                    // 지난 공: 나온 자리로 거른 것이 있었는데 못 쳤으면 센다. 두 번 이어지면 투수 손 자리를 잊고 다시 배운다
+                    // (투수·화면이 바뀌어 손 자리가 달라졌는데 진짜 공을 거르는 일이 이어지지 않게).
+                    if (originBlocked && !tappedSinceRelease) {
+                        if (++originStrikes >= 2) { relXs.clear(); relYs.clear(); originStrikes = 0 }
+                    } else if (tappedSinceRelease) originStrikes = 0
+                    originBlocked = false
+                    tappedSinceRelease = false
+                    releaseTs = ts - frameDt * 0.5
+                }
             }
             mkCand = null
             mkSame = false
@@ -541,13 +560,19 @@ class Engine {
                 val err = followRaw - tr.first
                 val fl = tr.first - followRel
                 if (abs(err) < 0.08) {
-                    if (fl in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) {
-                        speeds.add(fl, err)
-                        flight = fl
-                    }
+                    // 배울 때도 칠 때와 같은 값(탭할 때 예상한 비행 시간)을 기준으로 삼는다. 실제 비행 시간으로 배우면
+                    // 날아오며 느려지는 공(변화구 등)은 칠 때는 빠른 공으로 보여(예상 도착이 이르므로) 빠른 공의 보정을 받아 더 일찍 쳤다.
+                    if (fl0 in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) speeds.add(fl0, err)
+                    if (fl in SpeedMap.FLIGHT_MIN..SpeedMap.FLIGHT_MAX) flight = fl
                     measured = true
                 }
             }
+        }
+        // 도착까지 확인한 공이 던진 직후에 처음 보였거나(던진 때를 알 때), 처음 보였을 때 도착 크기의 1/5도 안 됐으면(멀리 = 손 가까이)
+        // 그 자리를 투수 손 자리로 배운다(노란 원을 못 봐 던진 때를 모르는 공에서도 배우게).
+        if (measured && (f.bornT - followRel in 0.0..REL_BORN_MAX || f.bornR <= followRef * REL_BORN_FRAC)) {
+            relXs.add(f.bornX); relYs.add(f.bornY)
+            while (relXs.size > REL_KEEP) { relXs.removeAt(0); relYs.removeAt(0) }
         }
         lastFlight = if (measured) flight else 0.0
         speedInfo = if (flight > 0) speedText(flight, measured) else ""
@@ -790,11 +815,41 @@ class Engine {
         val ag = t.areaGrowth()
         if (ag > 0 && ag < Math.pow(g, 1.6)) return false
         if (t.sizeFitErr() >= 0.12) return false
+        if (!originOk(t, refR)) { originBlocked = true; return false }
         if (t.lastT() - releaseTs in 0.0..SpeedMap.FLIGHT_MAX) {
             val big = t.predictSize(4 * refR)
             if (big != null && big - releaseTs < MIN_FLIGHT_TO_BIG) return false
         }
         return true
+    }
+
+    /** 배운 투수 손 자리(공이 처음 보이는 자리). 모자라거나 들쭉날쭉하면 null. */
+    private fun releasePoint(unit: Double): DoubleArray? {
+        if (relXs.size < REL_MIN_N) return null
+        val mx = relXs.sorted()[relXs.size / 2]
+        val my = relYs.sorted()[relYs.size / 2]
+        val dev = relXs.indices.map { hypot(relXs[it] - mx, relYs[it] - my) }.sorted()[relXs.size / 2]
+        if (dev > REL_MAX_DEV * unit) return null
+        return doubleArrayOf(mx, my)
+    }
+
+    /**
+     * 공이 투수 손(배운 자리)에서 나온 것으로 볼 수 있는지.
+     * 공은 손에서 작게 나와 커지면서 도착 자리(노란 원)로 간다. 화면 속 자리는 크기에 따라 손에서 도착 자리 쪽으로 곧게 옮겨 가므로,
+     * 처음 보였을 때 작았다면 그 자리는 손 가까이여야 한다(처음 보인 크기만큼 간 거리 + 공 두 개 + 꺾이는 양 넉넉히).
+     * 던진 뒤 도착 자리 둘레에서 작게 생겨 커지는 것(노란 원이 사라지며 드러난 투수 몸·다리, 자세가 바뀌며 생긴 하얀 조각)은 공이 아니다.
+     * 느린 변화구는 공이 아직 멀리 있을 동안 이런 것이 먼저 커져서, 공으로 보고 0.3~0.5초 일찍 치는 일이 시뮬레이션에서 나왔다.
+     * 느리거나 날아오며 느려지는 공도 손에서 나오는 것은 같으므로 이 판정에 걸리지 않는다.
+     * 손 자리를 아직 모르거나(처음 몇 공), 도착 자리(원)를 모르거나, 던진 때를 모르면 따지지 않는다.
+     */
+    private fun originOk(t: Tracker, refR: Double): Boolean {
+        val m = target ?: return true
+        if (t.bornT - releaseTs !in 0.0..SpeedMap.FLIGHT_MAX) return true
+        val rel = releasePoint(unitNow) ?: return true
+        val rArr = if (m.solid) refR * GHOST_TO_BALL else refR
+        val d = hypot(m.x - rel[0], m.y - rel[1])
+        val f = ((t.bornR / rArr - 1.0 / REL_DEPTH) / (1 - 1.0 / REL_DEPTH)).coerceIn(0.0, 1.0)
+        return hypot(t.bornX - rel[0], t.bornY - rel[1]) <= 2 * rArr + f * (d + 4 * rArr)
     }
 
     private fun pick(c: EngineCfg, refR: Double): Tracker? {
@@ -836,6 +891,16 @@ class Engine {
          */
         const val MAX_CANDS = 32
         const val MAX_TRACKS = 24
+        /** 투수 손 자리: 이만큼 모이면 쓴다, 최근 이만큼만 기억한다, 던진 뒤 이 시간(초) 안에 처음 보인 공만 배운다,
+         *  모인 자리들이 (화면 짧은 변 × 이 값)보다 흩어져 있으면 안 쓴다 */
+        const val REL_MIN_N = 3
+        const val REL_KEEP = 7
+        const val REL_BORN_MAX = 0.12
+        /** 처음 보였을 때 크기가 도착 크기의 이만큼 안쪽이면 손 가까이에서 처음 보인 것으로 본다(손에서 나올 때는 1/7쯤) */
+        const val REL_BORN_FRAC = 0.2
+        const val REL_MAX_DEV = 0.03
+        /** 도착할 때 공 크기 ÷ 손에서 나올 때 크기(= 카메라에서 투수 손까지 거리 ÷ 도착 자리까지 거리, 사진에서 6~8) */
+        const val REL_DEPTH = 7.0
         /**
          * 던진 뒤 공이 노란 원의 두 배 크기가 될 때까지 걸리는 시간의 하한(초). 두 배는 도착하고 조금 뒤이므로,
          * 이보다 빠르면 도착까지 0.28초도 안 걸린 셈이다(시속 210km가 넘는다). 시뮬레이션의 실제 공은 모두 0.4초 넘게 걸렸고,
