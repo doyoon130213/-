@@ -389,6 +389,8 @@ class DetectorTest {
         offset: Double, fps: Double, breakX: Double = 0.0,
         green: Set<Int> = emptySet(), takeBalls: Boolean = false, fake: Boolean = false, after: Double = -1.0,
         zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(), noBall: Set<Int> = emptySet(),
+        clutter: Int = 0, ballColor: ((Double) -> Int)? = null, redTint: Boolean = false, blobAtArrival: Boolean = false,
+        blobGrow: Double = 0.12,
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
@@ -416,7 +418,8 @@ class DetectorTest {
                 }
             }
             // 노란 원(0xAABBGGRR = R E0, G BC, B 2A), 볼이면 초록 원(R 40, G D0, B 50)
-            if (lt in 0.3..1.0 && k !in noCircle) disk(ax, ay, ar, if (k in green) GREEN_GHOST else 0xFF2ABCE0.toInt())
+            val ghostCol = if (k in green) GREEN_GHOST else 0xFF2ABCE0.toInt()
+            if (!redTint && lt in 0.3..1.0 && k !in noCircle) disk(ax, ay, ar, ghostCol)
             if (blob) disk(270.0, 30.0, 8.0, GREEN_GHOST)
             // 던지기 전에 원근으로 커지며 다가오는 하얀 것(투수 몸 등): 원이 떠 있으니 공이 아니다
             if (fake && lt in 0.35..0.95) {
@@ -429,6 +432,17 @@ class DetectorTest {
                 val q = (lt - after) / 0.25
                 disk(240.0, 120.0, 1.0 / (1.0 / 5 - (1.0 / 5 - 1.0 / 8.5) * q), 0xFFFAFAFA.toInt())
             }
+            // 던진 직후(1.0초부터 blobGrow초 동안) 공이 도착할 자리(노란 원이 있던 곳 바로 옆)에서 하얀 것이 빠르게 커지다 사라진다
+            // (노란 원이 사라지며 드러난 투수 몸·다리가 움직이는 것 같은 것). 그렇게 빨리 도착 크기 쪽으로 커지는 공은 없다.
+            if (blobAtArrival && lt in 1.0..1.0 + blobGrow) {
+                val q = (lt - 1.0) / blobGrow
+                disk(ax + ar * 0.9, ay - ar * 0.3, 1.0 / (1.0 / 5 - (1.0 / 5 - 1.0 / 10) * q), 0xFFFAFAFA.toInt())
+            }
+            // 공을 던지는 동안(0.95~1.3초) 투수 몸 조각처럼 작고 하얀 것들이 공 출발점 둘레에서 매 장 자리를 바꾸며 깜빡인다
+            if (clutter > 0 && lt in 0.95..1.3) {
+                val cr = Random((t * 1000).toLong())
+                for (q in 0 until clutter) disk(90.0 + cr.nextDouble() * 120, 60.0 + cr.nextDouble() * 120, 2.0 + cr.nextDouble() * 1.5, 0xFFFAFAFA.toInt())
+            }
             // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
             val s = (lt - 1.0) / 0.45
             if (s >= 0 && k !in noBall) {
@@ -438,9 +452,22 @@ class DetectorTest {
                     val f = (7.0 / z - 1) / 6.0
                     val bx = x0 + (ax - breakX - x0) * f + breakX * f * s * s * s
                     val by = y0 + (ay - y0) * f
-                    disk(bx, by, ar / z, 0xFFFAFAFA.toInt())
+                    val br = ar / z
+                    if (ballColor == null) disk(bx, by, br, 0xFFFAFAFA.toInt())
+                    else for (y in (by - br).toInt()..(by + br).toInt()) for (x in (bx - br).toInt()..(bx + br).toInt()) {
+                        if (x !in 0 until w || y !in 0 until h) continue
+                        val d = kotlin.math.hypot(x - bx, y - by) / br
+                        if (d <= 1) px[y * w + x] = ballColor(d)
+                    }
                 }
             }
+            // 빨간 반투명 막(특별 공 때 게임이 스트라이크 존 둘레에 덮는다): 실제 화면(305435f3)에서 잰 색 바뀜을 직선으로 줄인 것.
+            // 빨강은 밝게 들뜨고 초록·파랑은 고르게 어두워진다. 원은 막 위에 그려진다(사진의 구종 배지처럼).
+            if (redTint) for (i in px.indices) {
+                val v = px[i]
+                px[i] = rgba(132 + 39 * (v and 255) / 100, 4 + 72 * ((v shr 8) and 255) / 100, 8 + 67 * ((v shr 16) and 255) / 100)
+            }
+            if (redTint && lt in 0.3..1.0 && k !in noCircle) disk(ax, ay, ar, ghostCol)
             val plan = eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)
             plan?.let { taps.add(it) }
             rec.add(px, w, 0, 0, w, h, t, eng, plan, cfg.targetD / 2f)
@@ -501,6 +528,73 @@ class DetectorTest {
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.04)
+            }
+        }
+    }
+
+    /**
+     * 공을 던질 때 투수 몸이 움직여 공만 한 하얀 조각이 여러 개 생겨도, 공을 놓치지 않고 제때 친다.
+     * 흰 공도, 가운데만 하얗고 둘레가 파르스름한 특별 공(플래티넘)이나 회색 특별 공(실버)도.
+     * (예전에는 한 장에서 공 후보를 8개까지만 남겨, 하얀 조각들에 밀려 공을 늦게 알아채 늦게 치거나 못 쳤다)
+     */
+    @Test
+    fun engineHitsBallThroughReleaseClutter() {
+        val platinum = { d: Double -> if (d < 0.35) rgba(235, 240, 255) else rgba(120, 170, 245) }
+        val silver = { d: Double -> if (d < 0.3) rgba(215, 215, 218) else rgba(165, 165, 168) }
+        for ((name, col) in listOf("흰 공" to null, "플래티넘" to platinum, "실버" to silver)) for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, clutter = 12, ballColor = col).taps
+            assertEquals("$name fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("$name fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 빨간 반투명 막이 덮인 채로 공이 날아와도 제때 친다: 막에 물든 흰 공은 초록·파랑이 줄어 '하얀 색'이 아니게 된다.
+     * 조금 어두운 흰 공(240), 밝은 회색 실버 공(가운데 230, 둘레 205)으로 본다.
+     * (예전에는 막에 물든 공을 공 색으로 보지 않아 아예 못 찾았다)
+     */
+    @Test
+    fun engineHitsBallUnderRedOverlay() {
+        val dimWhite = { _: Double -> rgba(240, 240, 240) }
+        val silver = { d: Double -> if (d < 0.5) rgba(230, 230, 232) else rgba(205, 205, 208) }
+        for ((name, col) in listOf("어두운 흰 공" to dimWhite, "실버" to silver)) for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, ballColor = col, redTint = true).taps
+            assertEquals("$name fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("$name fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 던진 직후 공이 도착할 자리에서 하얀 것이 빠르게 커져도(투수 몸 등) 그것을 공으로 보고 일찍 치지 않는다:
+     * 그대로 이어 보면 던진 뒤 0.2초 만에 도착하는 셈인데, 그렇게 빠른 공은 없다(시속 240km가 넘는다).
+     */
+    @Test
+    fun engineIgnoresFastGrowingBlobAtArrival() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, blobAtArrival = true).taps
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 위와 같은데 조금 덜 빠르게(0.155초 동안) 커지는 것: 그대로 이어 보면 던진 뒤 0.27초쯤에 노란 원의 두 배가 되는 셈이다.
+     * 이것도 공일 수 없다(도착까지 0.28초가 안 걸리면 시속 210km가 넘는다).
+     * (시뮬레이션에서 던질 때 나타난 투수 다리를 공으로 보고 0.25초 일찍 친 일이 있었다: 두 배까지 0.26초로 나왔다)
+     */
+    @Test
+    fun engineIgnoresQuickGrowingBlobAtArrival() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, blobAtArrival = true, blobGrow = 0.155).taps
+            assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
             }
         }
     }

@@ -322,8 +322,13 @@ class Detector {
                             // 노란 원(공 올 자리)은 움직이지 않아서 '다가오는 공' 검사에서 걸러진다.
                             val lo = minOf(r, g, b); val hi = maxOf(r, g, b)
                             val gold = r >= 200 && g >= 150 && r - b >= 80
-                            if ((lo >= 175 && hi - lo <= 80) || gold) out = 2
-                            else if (hi >= 140) out = 1
+                            // 빨간 반투명 막(특별 공 때 게임이 스트라이크 존 둘레에 덮는다)에 물든 흰 공:
+                            // 빨강은 그대로이고 초록·파랑이 고르게 줄어 '하얀 색'이 아니게 된다(실제 화면: 흰색 → 빨강 222, 초록·파랑 167).
+                            val tinted = r >= 212 && g >= 150 && b >= 145 && abs(g - b) <= 25 && r - min(g, b) <= 80
+                            // 공 둘레(배경과 섞인 곳)는 밝기도 어느 정도 있어야 한다: 막에 물든 어두운 배경(빨강만 140쯤)은 공이 아니다.
+                            val lum = (r * 77 + g * 150 + b * 29) shr 8
+                            if ((lo >= 175 && hi - lo <= 80) || gold || tinted) out = 2
+                            else if (hi >= 140 && lum >= 100) out = 1
                         }
                         FindParams.COLOR -> {
                             val dr = abs(r - tr); val dg = abs(g - tg); val db = abs(b - tb)
@@ -934,16 +939,31 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
 
     fun maxR(): Double = rs.maxOrNull() ?: 0.0
 
-    /** 처음 대비 지금 넓이 비율(넓이를 모르면 0) */
-    fun areaGrowth(): Double =
-        if (areas.size < 2 || areas.first() <= 0 || areas.last() <= 0) 0.0 else areas.last() / areas.first()
+    /**
+     * 커진 정도를 잴 기준값: 첫 값. 다만 첫 값이 처음 BASE_N개 값 중 가장 크면 그 셋의 가운데값(점이 모자라면 첫 값).
+     * 공은 처음 잡힐 때 투수 손·흰 유니폼이나 옆의 하얀 조각과 붙어 크게 재지기 쉽다. 그런 첫 점을 기준으로 삼으면
+     * 공이 커진 정도를 작게 보아 '다가오는 공'으로 늦게 인정해(그 점이 궤적에서 빠질 때까지) 늦게 치거나 못 쳤다.
+     * 늘 가운데값을 쓰면 깨끗하게 잡힌 공은 기준이 커져 한 장 늦게 인정하므로(30fps에서 30ms쯤 늦게 침) 첫 값이 튈 때만 바꾼다.
+     */
+    private fun base(q: ArrayDeque<Double>): Double {
+        if (q.size <= BASE_N) return q.first()
+        val a = q[0]; val b = q[1]; val c = q[2]
+        return min(a, max(min(a, b), min(max(a, b), c)))
+    }
+
+    /** 처음(첫 값이 튀면 처음 세 점의 가운데값) 대비 지금 넓이 비율(넓이를 모르면 0) */
+    fun areaGrowth(): Double {
+        if (areas.size < 2) return 0.0
+        val b = base(areas)
+        return if (b <= 0 || areas.last() <= 0) 0.0 else areas.last() / b
+    }
 
     override fun toString(): String = ts.indices.joinToString(" ") {
         "t%.3f(%.0f,%.0f r%.1f)".format(ts[it], xs[it], ys[it], rs[it])
     }
 
-    /** 처음 대비 지금 공 크기 비율 */
-    fun growth(): Double = if (rs.size < 2) 1.0 else rs.last() / max(rs.first(), 0.5)
+    /** 처음(첫 값이 튀면 처음 세 점의 가운데값) 대비 지금 공 크기 비율 */
+    fun growth(): Double = if (rs.size < 2) 1.0 else rs.last() / max(base(rs), 0.5)
 
     /**
      * 공 반지름이 rr이 되는 시각. 반지름이 minR 이상인 마지막 점들(도착 가까이에서 잰 것)만으로 1/r 직선을 맞춘다.
@@ -1013,6 +1033,11 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             }
         }
         return DoubleArray(m) { a[it][m] / a[it][it] }
+    }
+
+    companion object {
+        /** 첫 값이 튀었는지 볼 처음 점 수(3으로 고정: 가운데값을 바로 구한다) */
+        const val BASE_N = 3
     }
 }
 

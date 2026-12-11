@@ -324,7 +324,8 @@ class Engine {
         markerSeen = target != null
         markerGreen = target?.green == true
 
-        cands = det.findBalls(px, stride, rx, ry, rw, rh, c.find)
+        // 후보를 넉넉히 받는다: 공을 던질 때 투수 몸이 움직여 생기는 하얀 조각들에 밀려 공이 빠지지 않게.
+        cands = det.findBalls(px, stride, rx, ry, rw, rh, c.find, MAX_CANDS)
         associate(followBall(cands, ts, c), ts, c)
         // 쉬는 시간(친 공이 지나갈 때까지) 동안 생긴 궤적은 지난 공의 흔적(공 뒤의 배경 변화 등)이다.
         // 쉬는 시간이 끝날 때 지금 안 보이는 궤적은 버린다(오래된 궤적으로 엉뚱하게 치지 않게).
@@ -754,9 +755,10 @@ class Engine {
         }
         for ((i, cd) in cands.withIndex()) {
             if (used[i]) continue
-            if (tracks.size >= 10) {
-                // 가장 오래 못 본 궤적을 버린다(지금 공으로 보는 궤적은 남긴다)
-                val old = tracks.filter { it !== best }.minByOrNull { it.lastT() } ?: break
+            if (tracks.size >= MAX_TRACKS) {
+                // 이번 장에 이어지지 않은 궤적 중 가장 오래 못 본 것을 버린다.
+                // 이번 장에 이어진 궤적(공일 수 있다)은 새 후보 때문에 버리지 않는다: 자리가 없으면 새 궤적을 만들지 않는다.
+                val old = tracks.filter { it !== best && it.lastT() < ts }.minByOrNull { it.lastT() } ?: break
                 tracks.remove(old)
             }
             // 공이 날아오는 동안 전부(0.4초 넘게) 기억한다: 길게 볼수록 일찍 쳐야 할 때도 예측이 정확하다.
@@ -773,6 +775,10 @@ class Engine {
      *  - 빠르게 커진다(1/r 직선 기울기): 날아오는 공은 1초에 몇 배씩 커진다
      *  - 넓이도 함께 커진다
      *  - 1/r 직선에 잘 맞는다
+     *  - 던진 순간을 알면: 그대로 커지면 던진 뒤 [MIN_FLIGHT_TO_BIG]초도 안 돼 노란 원(없으면 기본 도착 크기)의 두 배가 되는 것은
+     *    공이 아니다(도착할 때 공은 노란 원의 1.25배쯤이므로 그보다 한참 크다).
+     *    던질 때 노란 원이 사라지며 드러난 투수 몸·다리가 도착 자리 둘레에서 빠르게 커지는 것을 공으로 보고 0.2초쯤 일찍 치는 일이
+     *    시뮬레이션에서 나왔다. 실제 공은 아무리 빨라도 그보다 오래 걸린다.
      */
     private fun approaching(t: Tracker, refR: Double): Boolean {
         if (t.size < 5) return false
@@ -783,7 +789,12 @@ class Engine {
         // 공은 가로세로가 함께 커져 넓이가 지름의 제곱 이상으로 는다(한쪽으로만 넓어지는 몸통 등은 제외)
         val ag = t.areaGrowth()
         if (ag > 0 && ag < Math.pow(g, 1.6)) return false
-        return t.sizeFitErr() < 0.12
+        if (t.sizeFitErr() >= 0.12) return false
+        if (t.lastT() - releaseTs in 0.0..SpeedMap.FLIGHT_MAX) {
+            val big = t.predictSize(4 * refR)
+            if (big != null && big - releaseTs < MIN_FLIGHT_TO_BIG) return false
+        }
+        return true
     }
 
     private fun pick(c: EngineCfg, refR: Double): Tracker? {
@@ -818,6 +829,19 @@ class Engine {
         const val MARKER_MAX_SHOW = 4.0
         /** 한 번에 지켜볼 원 모양 자리 수 */
         const val MAX_SPOTS = 24
+        /**
+         * 한 장에서 받는 공 후보 수와 동시에 따라가는 궤적 수.
+         * 공을 던질 때 투수 몸이 움직이면 공만 한 하얀 조각이 여러 개 생긴다. 예전처럼 후보를 8개(하얀 정도로 줄 세움)만 받으면
+         * 공이(특히 덜 하얀 실버·플래티넘 공이) 조각들에 밀려 빠지고, 공을 늦게 알아채 늦게 치거나 못 쳤다.
+         */
+        const val MAX_CANDS = 32
+        const val MAX_TRACKS = 24
+        /**
+         * 던진 뒤 공이 노란 원의 두 배 크기가 될 때까지 걸리는 시간의 하한(초). 두 배는 도착하고 조금 뒤이므로,
+         * 이보다 빠르면 도착까지 0.28초도 안 걸린 셈이다(시속 210km가 넘는다). 시뮬레이션의 실제 공은 모두 0.4초 넘게 걸렸고,
+         * 던질 때 나타난 투수 다리 등은 0.26~0.29초로 나왔다(0.25초로는 다리를 공으로 보고 0.25초 일찍 친 일이 있었다).
+         */
+        const val MIN_FLIGHT_TO_BIG = 0.3
         /** 진한 원 가운데가 네모에서 (도착 공 반지름 × 이만큼) 넘게 벗어나면 볼 */
         const val ZONE_MARK_TOL = 1.25
         /** 큰 원(글자 원)은 가운데가 조금 어긋나 뜨므로 네모 폭 × 이만큼 더 봐준다 */
