@@ -585,8 +585,8 @@ class Engine {
         // 지금도 계속 커지는 중이어야 한다(커지다 멈춘 것은 공이 아니다).
         if (cur.recentGrowthRatio() < 0.4) return null
         val p = cur.persp(c.curve) ?: return cur.predictSize(c.targetD.toDouble())?.let { Plan(it, "크기(기본)") }
-        // 궤적이 매끄러워야 한다(이리저리 튀는 잡티 거르기)
-        if (cur.perspPosErr(p) > max(2.5, 0.25 * cur.last()!!.r)) return null
+        // 궤적이 매끄러워야 한다(이리저리 튀는 잡티 거르기). 맨 앞에 붙은 잡티 점은 이어 붙일 때 버린다([Tracker.dropStrayHead]).
+        if (cur.perspPosErr(p) > posErrLim(cur)) return null
         val end = p.sEnd(1.0)
         val pos = g ?: h
         val u = c.unit.toDouble()
@@ -752,6 +752,8 @@ class Engine {
             used[p.ci] = true
             done.add(p.tr)
             p.tr.add(ts, cands[p.ci].ball)
+            // 다가오는 공: 던지기 바로 전 공 옆에서 반짝한 조각이 맨 앞 점으로 붙었으면 버린다
+            if (c.sizeMode) p.tr.dropStrayHead(c.curve, MAX_STRAY_HEAD, MIN_FIT_AFTER_DROP, posErrLim(p.tr))
         }
         for ((i, cd) in cands.withIndex()) {
             if (used[i]) continue
@@ -779,6 +781,9 @@ class Engine {
      *    공이 아니다(도착할 때 공은 노란 원의 1.25배쯤이므로 그보다 한참 크다).
      *    던질 때 노란 원이 사라지며 드러난 투수 몸·다리가 도착 자리 둘레에서 빠르게 커지는 것을 공으로 보고 0.2초쯤 일찍 치는 일이
      *    시뮬레이션에서 나왔다. 실제 공은 아무리 빨라도 그보다 오래 걸린다.
+     *  - 커지는 빠르기가 그대로 간다: 뒤쪽 절반의 1/r 기울기가 앞쪽 절반의 [MIN_GROWTH_KEEP]배는 된다.
+     *    투수 다리는 커지는 빠르기가 금방 줄어서, 한두 장 뒤에는 위의 '너무 빨리 커짐' 기준을 통과해 버리고
+     *    원을 못 봐 던진 순간을 모를 때는 그 기준이 아예 없어서 공으로 보고 0.2~0.35초 일찍 쳤다(시뮬레이션).
      */
     private fun approaching(t: Tracker, refR: Double): Boolean {
         if (t.size < 5) return false
@@ -790,12 +795,16 @@ class Engine {
         val ag = t.areaGrowth()
         if (ag > 0 && ag < Math.pow(g, 1.6)) return false
         if (t.sizeFitErr() >= 0.12) return false
+        if (t.growthKeep() < MIN_GROWTH_KEEP) return false
         if (t.lastT() - releaseTs in 0.0..SpeedMap.FLIGHT_MAX) {
             val big = t.predictSize(4 * refR)
             if (big != null && big - releaseTs < MIN_FLIGHT_TO_BIG) return false
         }
         return true
     }
+
+    /** 원근 궤적에서 위치가 이만큼(px) 넘게 벗어나면 매끄럽지 않다(잡티): 2.5px 또는 지금 공 반지름의 25% 중 큰 것 */
+    private fun posErrLim(t: Tracker): Double = max(2.5, 0.25 * (t.last()?.r ?: 0f))
 
     private fun pick(c: EngineCfg, refR: Double): Tracker? {
         var bestT: Tracker? = null
@@ -842,6 +851,16 @@ class Engine {
          * 던질 때 나타난 투수 다리 등은 0.26~0.29초로 나왔다(0.25초로는 다리를 공으로 보고 0.25초 일찍 친 일이 있었다).
          */
         const val MIN_FLIGHT_TO_BIG = 0.3
+        /**
+         * 공으로 보려면 뒤쪽 절반의 커지는 빠르기(1/r 기울기)가 앞쪽 절반의 이만큼은 되어야 한다([Tracker.growthKeep]).
+         * 시뮬레이션(투구 1251개, 특별 공·빨간 막 포함)에서 칠 때의 진짜 공은 0.54 아래로 내려간 적이 없고,
+         * 공으로 보고 일찍 친 투수 다리는 모두 0.43 아래였다.
+         */
+        const val MIN_GROWTH_KEEP = 0.5
+        /** 궤적이 매끄럽지 않을 때 맨 앞에서 버려 볼 점 수(던지기 직전 공 옆 잡티가 붙은 경우, [Tracker.dropStrayHead]) */
+        const val MAX_STRAY_HEAD = 2
+        /** 맨 앞 점을 버린 뒤 남아야 하는 점 수(너무 적으면 아무 궤적이나 매끄러워 보인다) */
+        const val MIN_FIT_AFTER_DROP = 6
         /** 진한 원 가운데가 네모에서 (도착 공 반지름 × 이만큼) 넘게 벗어나면 볼 */
         const val ZONE_MARK_TOL = 1.25
         /** 큰 원(글자 원)은 가운데가 조금 어긋나 뜨므로 네모 폭 × 이만큼 더 봐준다 */

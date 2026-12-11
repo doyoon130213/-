@@ -384,13 +384,16 @@ class DetectorTest {
      * green: 이 번호의 공은 볼(초록 원). fake: 원이 떠 있는 동안(던지기 전) 다가오는 공처럼 커지는 하얀 것을 그린다.
      * after: 공이 지나간 뒤 이 시각(장면 안 시각)부터 0.25초 동안 제자리에서 공처럼 커지다 사라지는 하얀 것을 그린다.
      * zone: 흰 네모(스트라이크 존)를 안다고 엔진에 알려 준다. blob: 늘 같은 자리에 있는 작은 초록 무늬(전광판 글자 같은 것)를 그린다.
+     * rounds: 공 3개를 이만큼 되풀이한다(k번째 공은 GHOST_PITCHES[k % 3]).
+     * leg: 이 번호의 공은 던질 때 도착 자리 옆에서 투수 다리 같은 하얀 것이 드러나 커지는데, 커지는 빠르기가 금방 준다.
+     * flash: 이 번호의 공은 던지기 바로 전 한 장에만 공 출발점 옆에서 하얀 조각이 반짝인다.
      */
     private fun runGhostPitches(
         offset: Double, fps: Double, breakX: Double = 0.0,
         green: Set<Int> = emptySet(), takeBalls: Boolean = false, fake: Boolean = false, after: Double = -1.0,
         zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(), noBall: Set<Int> = emptySet(),
         clutter: Int = 0, ballColor: ((Double) -> Int)? = null, redTint: Boolean = false, blobAtArrival: Boolean = false,
-        blobGrow: Double = 0.12,
+        blobGrow: Double = 0.12, rounds: Int = 1, leg: Set<Int> = emptySet(), flash: Set<Int> = emptySet(),
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
@@ -405,10 +408,10 @@ class DetectorTest {
         val flights = ArrayList<Double>()
         var t = 0.0
         var lastK = 0
-        while (t < GHOST_CYC * GHOST_PITCHES.size) {
+        while (t < GHOST_CYC * GHOST_PITCHES.size * rounds) {
             val k = (t / GHOST_CYC).toInt()
             if (k != lastK) { flights.add(eng.lastFlight); lastK = k }
-            val (ax, ay, ar) = GHOST_PITCHES[k]
+            val (ax, ay, ar) = GHOST_PITCHES[k % GHOST_PITCHES.size]
             val lt = t - k * GHOST_CYC
             val px = IntArray(w * h) { 0xFF302820.toInt() }
             fun disk(cx: Double, cy: Double, r: Double, c: Int) {
@@ -438,6 +441,14 @@ class DetectorTest {
                 val q = (lt - 1.0) / blobGrow
                 disk(ax + ar * 0.9, ay - ar * 0.3, 1.0 / (1.0 / 5 - (1.0 / 5 - 1.0 / 10) * q), 0xFFFAFAFA.toInt())
             }
+            // 던질 때(1.0초부터 0.3초 동안) 도착 자리 옆에서 투수 다리 같은 하얀 것이 드러나 커진다.
+            // 처음엔 공보다 빠르게 커지다가 커지는 빠르기가 금방 줄어(반지름이 도착 공의 1.4배 쪽으로 다가감) 천천히 옆으로 움직인다.
+            if (k in leg && lt in 1.0..1.3) {
+                val q = lt - 1.0
+                disk(ax + ar * 1.3 + 20 * q, ay + ar * 0.2, ar * (1.4 - 1.0 * kotlin.math.exp(-q / 0.06)), 0xFFFAFAFA.toInt())
+            }
+            // 던지기 바로 전 한 장에만 공 출발점 옆에서 하얀 조각이 반짝인다(투수 손·유니폼 같은 것)
+            if (k in flash && lt > 1.0 - 1.5 / fps && lt < 1.0 - 0.5 / fps) disk(134.0, 134.0, 5.0, 0xFFFAFAFA.toInt())
             // 공을 던지는 동안(0.95~1.3초) 투수 몸 조각처럼 작고 하얀 것들이 공 출발점 둘레에서 매 장 자리를 바꾸며 깜빡인다
             if (clutter > 0 && lt in 0.95..1.3) {
                 val cr = Random((t * 1000).toLong())
@@ -593,6 +604,40 @@ class DetectorTest {
         for (fps in listOf(30.0, 60.0)) {
             val taps = runGhostPitches(0.15, fps, blobAtArrival = true, blobGrow = 0.155).taps
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 던질 때 도착 자리 옆에서 투수 다리 같은 하얀 것이 드러나 커져도 공으로 보지 않는다(원이 뜰 때도, 안 뜰 때도).
+     * 다리는 처음엔 공보다 빠르게 커지지만 커지는 빠르기가 금방 줄어서, 한두 장 뒤에는 '너무 빨리 커짐' 기준을 통과한다.
+     * 원을 못 봐 던진 순간을 모를 때는 그 기준이 아예 없다.
+     * (이 기준이 없을 때는 원이 안 뜬 60fps 공에서 다리를 공으로 보고 0.22초 일찍 쳤다)
+     * 2바퀴째 공 3개는 원이 안 뜬다(1바퀴째 배운 크기로 친다).
+     */
+    @Test
+    fun engineIgnoresLegWithFadingGrowth() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, rounds = 2, noCircle = setOf(3, 4, 5), leg = (0..5).toSet()).taps
+            assertEquals("fps=$fps taps=$taps", 6, taps.size)
+            for ((i, tp) in taps.withIndex()) {
+                assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
+            }
+        }
+    }
+
+    /**
+     * 원이 안 뜨는 공에서, 던지기 바로 전 공 출발점 옆에서 반짝한 하얀 조각이 공 궤적의 맨 앞 점으로 붙어도 늦게 치지 않는다.
+     * (따라가기 시작할 땐 움직임을 몰라 멀리까지 이어 붙인다. 그 점을 버리지 않으면 궤적이 매끄럽지 않다고 보고
+     * 그 점이 궤적에서 빠질 때까지 0.08~0.11초 늦게 쳤다)
+     */
+    @Test
+    fun engineIgnoresStrayPointBeforeRelease() {
+        for (fps in listOf(30.0, 60.0)) {
+            val taps = runGhostPitches(0.15, fps, rounds = 2, noCircle = setOf(3, 4, 5), flash = setOf(3, 4, 5)).taps
+            assertEquals("fps=$fps taps=$taps", 6, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
             }
