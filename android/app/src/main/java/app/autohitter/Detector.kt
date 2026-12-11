@@ -746,9 +746,38 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     var bornR = 0.0
         private set
 
+    /** 맨 앞 점을 이미 버렸는지([dropStrayHead]는 궤적마다 한 번만) */
+    private var headDropped = false
+
     fun reset() {
         if (ts.isNotEmpty()) resets++
         ts.clear(); xs.clear(); ys.clear(); rs.clear(); areas.clear()
+        headDropped = false
+    }
+
+    /**
+     * 궤적 맨 앞 점(maxDrop개까지)이 나머지 궤적과 안 맞으면 버린다. 버린 점 수를 돌려준다.
+     * 던지기 바로 전 공 옆에서 반짝한 하얀 조각이 공 궤적의 첫 점으로 붙는 일이 있다(따라가기 시작할 땐 움직임을 몰라 멀리까지 이어 붙인다).
+     * 그 점이 남아 있으면 궤적이 매끄럽지 않고 크기도 1/r 직선에서 벗어나 보여서, 그 점이 궤적에서 빠질 때까지 공을 늦게 알아챘다.
+     * 앞의 점을 넣으면 원근 궤적에서 위치가 lim(px) 넘게 벗어나는데 빼면 lim 안쪽이고, minKeep개 이상 남을 때만 버린다(궤적마다 한 번).
+     * 크기로는 판단하지 않는다: 커지는 빠르기가 줄어드는 투수 다리는 앞쪽 점이 빠지면 곧게 다가오는 공처럼 보일 수 있다.
+     */
+    fun dropStrayHead(curve: Boolean, maxDrop: Int, minKeep: Int, lim: Double): Int {
+        if (headDropped) return 0
+        val all = persp(curve) ?: return 0
+        if (perspPosErr(all) <= lim) return 0
+        for (k in 1..maxDrop) {
+            if (ts.size - k < minKeep) break
+            val p = persp(curve, k) ?: continue
+            if (perspPosErr(p, k) > lim) continue
+            val fromBirth = ts.first() == bornT
+            repeat(k) { ts.removeFirst(); xs.removeFirst(); ys.removeFirst(); rs.removeFirst(); areas.removeFirst() }
+            // 버린 점이 처음 본 점이었으면 남은 첫 점을 처음 본 때·자리·크기로 삼는다(잡티는 공이 나온 자리가 아니다)
+            if (fromBirth) { bornT = ts.first(); bornX = xs.first(); bornY = ys.first(); bornR = rs.first() }
+            headDropped = true
+            return k
+        }
+        return 0
     }
 
     /** 현재 속력 (px/s). 점이 3개 미만이면 0. */
@@ -845,25 +874,25 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
 
     /**
      * 원근 궤적 맞춤 결과. 1/r, x/r, y/r 가 시간에 대해 직선(휘는 공은 x/r, y/r 2차)이라고 보고 맞춘다.
-     * 시간은 마지막 관측 시각(t0)부터 잰 초(s).
+     * 시간은 마지막 관측 시각(t0)부터 잰 초(s). from: 이 번째 점부터만 쓴다(앞의 점은 빼고 맞춘다).
      */
-    fun persp(curve: Boolean): Persp? {
-        if (ts.size < 4) return null
-        val wf = fit(ArrayDeque(rs.map { 1.0 / max(it, 0.5) }), 1, rs.map { it * it * it * it })
+    fun persp(curve: Boolean, from: Int = 0): Persp? {
+        if (ts.size - from < 4) return null
+        val wf = fit(ArrayDeque(rs.map { 1.0 / max(it, 0.5) }), 1, rs.map { it * it * it * it }, from)
         val t0 = ts.last()
         val us = ArrayDeque<Double>()
         val vs = ArrayDeque<Double>()
         for (i in ts.indices) {
             val w = ev(wf, ts[i] - t0)
-            if (w <= 0) return null
+            if (i >= from && w <= 0) return null
             us.addLast(xs[i] * w)
             vs.addLast(ys[i] * w)
         }
         // x/r 의 오차는 작은 공일수록 커서(위치 오차 ÷ r) 큰 공에 무게(r^2)를 준다.
         val wts = rs.map { it * it }
         // 휘는 공(2차)은 점이 충분하고 오래 봤을 때만: 짧은 궤적의 2차식은 멀리 내다볼 때 크게 빗나간다.
-        val deg = if (curve && ts.size >= 8 && span() >= 0.15) 2 else 1
-        return Persp(t0, wf, fit(us, deg, wts), fit(vs, deg, wts))
+        val deg = if (curve && ts.size - from >= 8 && ts.last() - ts[from] >= 0.15) 2 else 1
+        return Persp(t0, wf, fit(us, deg, wts, from), fit(vs, deg, wts, from))
     }
 
     /** 마지막으로 본 시각 */
@@ -926,14 +955,31 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
     }
 
     /**
-     * 원근 궤적에서 관측 위치가 벗어난 정도(px, 큰 공에 무게 r^2).
+     * 커지는 빠르기가 뒤로 갈수록 얼마나 남아 있는지: 뒤쪽 절반의 1/r 기울기 ÷ 앞쪽 절반의 1/r 기울기
+     * (작은 공은 크기 오차가 커서 두 절반 모두 무게 r^2).
+     * 곧게 다가오는 공은 1/r이 시간에 대해 직선이라 1 언저리다. 던질 때 드러나 빠르게 커지다 느려지는
+     * 투수 다리 같은 것은 0에 가깝다. 점이 5개보다 적으면 1, 앞쪽 절반이 커지지 않았으면 무한대(판단하지 않음).
+     */
+    fun growthKeep(): Double {
+        val n = ts.size
+        if (n < 5) return 1.0
+        val h = (n + 1) / 2
+        val inv = ArrayDeque(rs.map { 1.0 / max(it, 0.5) })
+        val wts = rs.map { it * it }
+        val early = fit(inv, 1, wts, 0, h)[1]
+        val late = fit(inv, 1, wts, n - h)[1]
+        return if (early >= 0) Double.POSITIVE_INFINITY else late / early
+    }
+
+    /**
+     * 원근 궤적에서 관측 위치가 벗어난 정도(px, 큰 공에 무게 r^2). from 번째 점부터 본다.
      * 진짜 공은 매끄럽게 날아와 1~2px 안쪽이고, 이리저리 튀는 잡티는 훨씬 크다.
      */
-    fun perspPosErr(p: Persp): Double {
+    fun perspPosErr(p: Persp, from: Int = 0): Double {
         var e = 0.0
         var sw = 0.0
         val t0 = ts.last()
-        for (i in ts.indices) {
+        for (i in from until ts.size) {
             val s = ts[i] - t0
             val wt = rs[i] * rs[i]
             val dx = xs[i] - p.x(s)
@@ -1015,12 +1061,12 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
         return v
     }
 
-    /** 마지막 시각을 0으로 둔 다항식 최소제곱 맞춤. 계수는 낮은 차수부터. */
-    private fun fit(v: ArrayDeque<Double>, deg: Int, wts: List<Double>? = null, from: Int = 0): DoubleArray {
+    /** 마지막 시각을 0으로 둔 다항식 최소제곱 맞춤(점 from ~ to-1). 계수는 낮은 차수부터. */
+    private fun fit(v: ArrayDeque<Double>, deg: Int, wts: List<Double>? = null, from: Int = 0, to: Int = ts.size): DoubleArray {
         val m = deg + 1
         val a = Array(m) { DoubleArray(m + 1) }
         val t0 = ts.last()
-        for (i in from until ts.size) {
+        for (i in from until to) {
             val t = ts[i] - t0
             val pw = DoubleArray(2 * m)
             pw[0] = 1.0
@@ -1035,7 +1081,7 @@ class Tracker(private val keep: Int = 8, private val maxGap: Double = 0.2) {
             var piv = col
             for (r in col + 1 until m) if (abs(a[r][col]) > abs(a[piv][col])) piv = r
             val tmp = a[col]; a[col] = a[piv]; a[piv] = tmp
-            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1, wts, from).copyOf(m) else doubleArrayOf(v.last(), 0.0)
+            if (abs(a[col][col]) < 1e-12) return if (deg > 1) fit(v, deg - 1, wts, from, to).copyOf(m) else doubleArrayOf(v.last(), 0.0)
             for (r in 0 until m) {
                 if (r == col) continue
                 val f = a[r][col] / a[col][col]
