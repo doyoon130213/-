@@ -38,6 +38,8 @@ class CaptureService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         @Volatile var instance: CaptureService? = null
+        /** 켤 때마다 자동으로 저장할 '못 친 공' 기록 수 */
+        const val AUTO_SAVE_MAX = 5
     }
 
     lateinit var cfg: Cfg
@@ -70,6 +72,7 @@ class CaptureService : Service() {
     val speedInfo get() = engine.speedInfo
     val speedLearned get() = engine.speeds.describe()
     @Volatile var taps = 0; private set
+    private var autoSaved = 0       // 이번에 켠 뒤 자동으로 저장한 '못 친 공' 기록 수
     @Volatile var tapFailed = false; private set
     @Volatile var lastBall: Ball? = null; private set   // 화면 좌표
     @Volatile var pickAt: FloatArray? = null             // 색을 찍을 화면 좌표
@@ -360,7 +363,8 @@ class CaptureService : Service() {
         }
         val ec = engineCfg(s, w, h, learning)
         val plan = engine.frame(px, stride, rx, ry, rw, rh, ts, System.nanoTime() / 1e9, ec, active && !learning)
-        rec.add(px, stride, rx, ry, rw, rh, ts, engine, plan)
+        rec.add(px, stride, rx, ry, rw, rh, ts, engine, plan, ec.targetD / 2f)
+        rec.takeMissed()?.let { if (active && !learning) autoSaveMissed(it) }
         lastBall = engine.lastBall?.let { Ball(it.x / s, it.y / s, it.r / s) }
         if (learning) {
             learn(stride, w, h, ts, s, rx, ry, rw, rh)
@@ -505,22 +509,40 @@ class CaptureService : Service() {
         p.show()
     }
 
-    /** 마지막 공 기록(프레임 묶음)을 그림 한 장으로 사진첩에 저장한다. */
+    /**
+     * 최근 공(2분 안, 최대 3개)을 공마다 그림 한 장씩 사진첩에 저장한다. 늦게·빨리 친 공을 보고 몇 초 뒤에 눌러도 남아 있다.
+     * 공 기록이 아직 없으면 지금까지 모은 프레임을 한 장으로 저장한다.
+     */
     fun saveRecord() {
         capHandler.post {
-            val shots = rec.forSave(System.nanoTime() / 1e9)
-            if (shots.isEmpty()) {
-                say("아직 기록이 없어요. 공을 한 번 던지게 한 뒤 눌러 주세요", 4000)
-                return@post
+            val now = System.nanoTime() / 1e9
+            val recent = rec.recent(now)
+            val jobs = ArrayList<Pair<List<Recorder.Shot>, List<String>>>()
+            if (recent.isNotEmpty()) {
+                val n = recent.size
+                // 가장 최근 공이 1번
+                for ((i, p) in recent.asReversed().withIndex()) {
+                    val ago = (now - p.at).toInt()
+                    jobs.add(p.shots to recordHeader("최근 공 ${i + 1}/$n (${ago}초 전) · 이 공: ${p.result}"))
+                }
+            } else {
+                val shots = rec.forSave(now)
+                if (shots.isEmpty()) {
+                    say("아직 기록이 없어요. 공을 한 번 던지게 한 뒤 눌러 주세요", 4000)
+                    return@post
+                }
+                jobs.add(shots to recordHeader(null))
             }
-            val head = recordHeader()
             say("기록 저장 중…")
             Thread {
                 try {
-                    val bmp = RecordSheet.render(shots, head)
-                    val where = RecordSheet.save(this, bmp)
-                    bmp.recycle()
-                    say("기록을 저장했어요 ($where)", 5000)
+                    var where = ""
+                    for ((i, j) in jobs.withIndex()) {
+                        val bmp = RecordSheet.render(j.first, j.second)
+                        where = RecordSheet.save(this, bmp, if (jobs.size > 1) "_${i + 1}" else "")
+                        bmp.recycle()
+                    }
+                    say("기록 ${jobs.size}장을 저장했어요 ($where) · 1번이 가장 최근 공", 6000)
                 } catch (e: Throwable) {
                     say("기록 저장 실패: ${e.message}", 5000)
                 }
@@ -528,7 +550,26 @@ class CaptureService : Service() {
         }
     }
 
-    private fun recordHeader(): List<String> {
+    /** 공이나 투구 원을 봤는데 치지도 볼로 거르지도 않은 공을 자동으로 사진첩에 저장한다(켤 때마다 AUTO_SAVE_MAX장까지). */
+    private fun autoSaveMissed(p: Recorder.Pitch) {
+        if (!cfg.autoRecord || autoSaved >= AUTO_SAVE_MAX) return
+        autoSaved++
+        val k = autoSaved
+        val head = recordHeader("못 친 공 자동 기록 $k/$AUTO_SAVE_MAX · 이 공: ${p.result}")
+        Thread {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                val bmp = RecordSheet.render(p.shots, head)
+                val where = RecordSheet.save(this, bmp, "_miss$k")
+                bmp.recycle()
+                say("못 친 공을 기록했어요 ($where, $k/$AUTO_SAVE_MAX)", 4000)
+            } catch (e: Throwable) {
+                say("기록 저장 실패: ${e.message}", 5000)
+            }
+        }.start()
+    }
+
+    private fun recordHeader(pitchLine: String?): List<String> {
         val c = cfg
         val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
         val date = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
@@ -541,10 +582,11 @@ class CaptureService : Service() {
             c.hasRegion() -> "직접 그린 영역"
             else -> "화면 전체"
         }
-        return listOf(
+        return listOfNotNull(
             "공 자동 타격기 v$ver · $date",
+            pitchLine,
             "${fps.toInt()}fps · 타이밍 ${c.offset}ms · 쉬는 시간 ${c.cooldown}ms · 볼 거르기 ${if (c.takeBalls) "켬" else "끔"} · 마지막 탭 기준: ${engine.lastHow.ifEmpty { "-" }}",
-            "마지막 공: ${engine.pitchInfo.ifEmpty { "-" }}",
+            "저장할 때 엔진: ${engine.pitchInfo.ifEmpty { "-" }}",
             "구속: ${engine.speedInfo.ifEmpty { "-" }} · 구속별 보정: ${engine.speeds.describe()}",
             "배운 도착 크기 ${engine.sizes.size}개 · 노란원 대비 ${k}배 · 화면 ${screenW}x$screenH · 캡처 ${fw}x$fh",
             "감지 영역: $area",

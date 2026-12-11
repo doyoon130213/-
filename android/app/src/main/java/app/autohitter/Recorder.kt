@@ -7,9 +7,10 @@ import kotlin.math.max
 /**
  * 문제 찾기용 기록. 최근 프레임(감지 영역만, 줄여서)과 그때 엔진이 본 것을 돌려 가며 모아 두다가,
  * 공·노란 원·탭이 있고 나서 0.6초 동안 조용해지면 그 묶음을 '마지막 공'으로 남긴다.
+ * 최근 공 몇 개(keep)는 그릴 프레임만 추려 결과(침 / 볼로 보고 안 침 / 못 침)와 함께 따로 둔다.
  * 안드로이드와 상관없는 순수 계산(그림 저장은 RecordSheet).
  */
-class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
+class Recorder(private val cap: Int = 80, private val maxSide: Int = 200, private val keep: Int = 3) {
     class Shot(
         val ts: Double,
         val w: Int, val h: Int, val sc: Int,   // 줄인 크기, 줄인 배율
@@ -21,7 +22,11 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
         val target: Marker?,                   // 목표로 삼은 노란 원
         val tap: TapPlan?,                     // 이 프레임에서 예약한 탭
         val info: String,
+        val skip: Boolean = false,             // 이 프레임에서 볼이라 치지 않고 보냈다
     )
+
+    /** 공 하나의 기록(그릴 프레임만)과 그 공을 어떻게 했는지. missed = 공이나 투구 원을 봤는데 치지도 거르지도 않았다. */
+    class Pitch(val shots: List<Shot>, val at: Double, val result: String, val missed: Boolean)
 
     private val ring = arrayOfNulls<Shot>(cap)
     private var head = 0
@@ -31,8 +36,11 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
     /** 마지막 공 기록(시간 순) */
     @Volatile var last: List<Shot>? = null; private set
     @Volatile var lastAt = 0.0; private set
+    private val hist = ArrayDeque<Pitch>()
+    private var missedNew: Pitch? = null
 
-    fun add(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, e: Engine, tap: TapPlan?) {
+    /** arriveR = 도착할 때 공 반지름(기본값, 프레임 픽셀): 이만큼 가까이 온 공을 안 쳤으면 '못 침'으로 본다. */
+    fun add(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, e: Engine, tap: TapPlan?, arriveR: Float = 0f) {
         val sc = max(1, (max(rw, rh) + maxSide - 1) / maxSide)
         val w = rw / sc
         val h = rh / sc
@@ -46,21 +54,38 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
             if (src + (w - 1) * sc >= px.size) break
             for (x in 0 until w) buf[dst + x] = px[src + x * sc]
         }
+        val skip = e.skipTs == ts
         ring[head] = Shot(
             ts, w, h, sc, rx, ry, buf,
-            e.cands.map { it.ball }, if (e.seen) e.lastBall else null, e.rawMarker, e.target, tap, e.pitchInfo,
+            e.cands.map { it.ball }, if (e.seen) e.lastBall else null, e.rawMarker, e.target, tap, e.pitchInfo, skip,
         )
         head = (head + 1) % cap
-        if (e.seen || e.rawMarker != null || tap != null) {
+        if (e.seen || e.rawMarker != null || tap != null || skip) {
             lastEvent = ts
             armed = true
         }
         if (armed && ts - lastEvent >= 0.6) {
             armed = false
-            last = takeAll()
+            val all = takeAll()
+            last = all
             lastAt = ts
+            val p = pitchOf(all, ts, arriveR)
+            synchronized(hist) {
+                hist.addLast(p)
+                while (hist.size > keep) hist.removeFirst()
+                if (p.missed) missedNew = p
+            }
         }
     }
+
+    /** 최근 공 기록(오래된 것부터) */
+    fun pitches(): List<Pitch> = synchronized(hist) { hist.toList() }
+
+    /** 최근 공 기록 중 maxAge초 안의 것(오래된 것부터) */
+    fun recent(now: Double, maxAge: Double = RECENT_S): List<Pitch> = synchronized(hist) { hist.filter { now - it.at < maxAge } }
+
+    /** 새로 생긴 '못 친 공' 기록을 꺼낸다(한 번만 돌려준다). */
+    fun takeMissed(): Pitch? = synchronized(hist) { missedNew.also { missedNew = null } }
 
     /** 지금까지 모은 것을 꺼낸다(고리는 비워서 꺼낸 이미지를 덮어쓰지 않게 한다). */
     fun takeAll(): List<Shot> {
@@ -74,6 +99,41 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200) {
     fun forSave(now: Double): List<Shot> {
         val l = last
         return if (l != null && l.isNotEmpty() && now - lastAt < 60) l else takeAll()
+    }
+
+    companion object {
+        /** '기록 저장'에 넣을 최근 공: 이만큼(초) 안의 것 */
+        const val RECENT_S = 120.0
+        /** 도착 크기(반지름)의 이만큼 넘게 커진 공을 안 쳤으면 '못 침' */
+        const val MISS_R = 0.6f
+
+        /**
+         * 공 하나의 결과를 정한다: 탭했으면 '침', 볼로 보냈으면 '볼로 보고 안 침', 초록 원(볼)만 봤으면 '볼(초록 원)이라 안 침',
+         * 공이 도착 크기 가까이 왔거나 투구 원을 봤는데 치지도 거르지도 않았으면 '못 침'(그때 엔진이 남긴 까닭을 붙인다).
+         */
+        fun pitchOf(all: List<Shot>, at: Double, arriveR: Float): Pitch {
+            val tapShot = all.lastOrNull { it.tap != null }
+            val skipShot = all.lastOrNull { it.skip }
+            val maxR = all.maxOfOrNull { it.ball?.r ?: 0f } ?: 0f
+            val circle = all.any { it.target != null }
+            val green = all.any { it.target?.green == true }
+            val lastBall = all.lastOrNull { it.ball != null }
+            // 엔진이 안 친 까닭('던지기 전이라 안 침', '너무 늦게 알아채 못 침' 등)이 남은 마지막 프레임
+            val why = all.lastOrNull { it.info.contains("안 침") || it.info.contains("못 침") }?.info
+            val result: String
+            var missed = false
+            when {
+                tapShot != null -> result = "침 · " + tapShot.info
+                skipShot != null -> result = "볼로 보고 안 침 · " + skipShot.info
+                green -> result = "볼(초록 원)이라 안 침" + (lastBall?.let { " · " + it.info } ?: " · 공은 못 봄")
+                (arriveR > 0f && maxR >= arriveR * MISS_R) || circle -> {
+                    missed = true
+                    result = "못 침 · " + (why ?: lastBall?.info ?: "공을 못 봄(원만 봄)")
+                }
+                else -> result = "공 없음"
+            }
+            return Pitch(SheetPlan(all, 0).sel, at, result, missed)
+        }
     }
 }
 

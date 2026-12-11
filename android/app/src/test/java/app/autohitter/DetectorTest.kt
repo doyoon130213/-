@@ -388,7 +388,7 @@ class DetectorTest {
     private fun runGhostPitches(
         offset: Double, fps: Double, breakX: Double = 0.0,
         green: Set<Int> = emptySet(), takeBalls: Boolean = false, fake: Boolean = false, after: Double = -1.0,
-        zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(),
+        zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(), noBall: Set<Int> = emptySet(),
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
@@ -431,7 +431,7 @@ class DetectorTest {
             }
             // 공: 1.0초에 (150, 120)에서 출발해 1.45초에 (ax, ay)에 반지름 ar로 도착(원근)
             val s = (lt - 1.0) / 0.45
-            if (s >= 0) {
+            if (s >= 0 && k !in noBall) {
                 val z = 7.0 - 6.0 * s
                 if (z > 0.6) {
                     val x0 = 150.0; val y0 = 120.0
@@ -443,7 +443,7 @@ class DetectorTest {
             }
             val plan = eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)
             plan?.let { taps.add(it) }
-            rec.add(px, w, 0, 0, w, h, t, eng, plan)
+            rec.add(px, w, 0, 0, w, h, t, eng, plan, cfg.targetD / 2f)
             t += 1 / fps
         }
         flights.add(eng.lastFlight)
@@ -680,6 +680,31 @@ class DetectorTest {
             assertEquals("fps=$fps 원 없음 taps=$none", 2, none.size)
             assertEquals(0 * GHOST_CYC + 1.30, none[0].at, 0.08)
             assertEquals(2 * GHOST_CYC + 1.30, none[1].at, 0.08)
+        }
+    }
+
+    /**
+     * 기록: 최근 공마다 결과(침 / 볼로 보고 안 침 / 못 침)를 남기고,
+     * 투구 원은 떴는데 공을 못 봐서 치지도 거르지도 않은 공은 '못 침'으로 한 번만 알려 준다(자동 저장용).
+     */
+    @Test
+    fun recorderKeepsRecentPitchesAndFlagsMissed() {
+        for (fps in listOf(30.0, 60.0)) {
+            // 0번: 원만 뜨고 공은 안 보임, 1번: 초록 원(볼), 2번: 보통 공
+            val run = runGhostPitches(0.15, fps, green = setOf(1), takeBalls = true, noBall = setOf(0))
+            val ps = run.rec.pitches()
+            assertTrue("fps=$fps pitches=${ps.map { it.result }}", ps.size >= 2)
+            assertTrue("fps=$fps ${ps[0].result}", ps[0].missed && ps[0].result.startsWith("못 침"))
+            assertTrue("fps=$fps ${ps[1].result}", !ps[1].missed && ps[1].result.startsWith("볼로 보고 안 침"))
+            val m = run.rec.takeMissed()
+            assertTrue("fps=$fps missed", m != null && m === ps[0])
+            assertEquals(null, run.rec.takeMissed())
+            // 그릴 프레임만 추려 둔다
+            assertTrue(ps.all { it.shots.size in 1..SheetPlan.MAX_TILES })
+            // 다 친 경기는 모두 '침', '못 침' 알림 없음
+            val ok = runGhostPitches(0.15, fps).rec
+            assertTrue("fps=$fps ${ok.pitches().map { it.result }}", ok.pitches().isNotEmpty() && ok.pitches().all { it.result.startsWith("침") && !it.missed })
+            assertEquals(null, ok.takeMissed())
         }
     }
 

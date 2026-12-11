@@ -69,8 +69,8 @@ object RecordSheet {
     }
 
     /** 사진첩(Pictures/AutoHitter)에 저장하고 어디에 있는지 돌려준다. */
-    fun save(ctx: Context, bmp: Bitmap): String {
-        val name = "autohitter_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+    fun save(ctx: Context, bmp: Bitmap, tag: String = ""): String {
+        val name = "autohitter_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + tag + ".jpg"
         if (Build.VERSION.SDK_INT >= 29) {
             val v = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, name)

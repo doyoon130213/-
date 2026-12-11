@@ -273,6 +273,7 @@ class Engine {
     var aimEarlySig = AIM_EARLY_SIG                             // 볼 판정용 자리를 얼마나 이르게 잡을지(시험용으로 바꿀 수 있게)
     @Volatile var speedInfo: String = ""; private set          // 마지막 공의 구속(화면 표시용)
     @Volatile var lastFlight = 0.0; private set                 // 마지막 공이 던진 뒤 도착까지 걸린 시간(초, 0 = 모름)
+    @Volatile var skipTs = -10.0; private set                   // 마지막으로 볼이라 치지 않고 보낸 프레임 시각(기록용)
 
     // 화면 표시·기록용 상태
     @Volatile var seen = false; private set
@@ -301,6 +302,7 @@ class Engine {
         mkSame = false
         markerOnTs = -10.0
         circleTs = -100.0
+        skipTs = -10.0
         spots.clear()
         staticMk.clear()
         releaseTs = -10.0
@@ -372,6 +374,7 @@ class Engine {
             coolPending = true
             lastTapTrack = cur.toString()
             lastHow = "볼 거름·$ballWhy"
+            skipTs = ts
             startFollow(cur, plan)
             ghostTs = -10.0
             hintTs = -10.0

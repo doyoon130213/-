@@ -48,6 +48,7 @@ class Cfg(ctx: Context) {
     @Volatile var useMarker = sp.getBoolean("useMarker", true) // 노란 원(공 올 자리) 쓰기
     @Volatile var tapMarker = sp.getBoolean("tapMarker", true) // 노란 원 자리를 탭
     @Volatile var takeBalls = sp.getBoolean("takeBalls", true) // 볼 거르기(초록 원이 뜬 공은 안 침)
+    @Volatile var autoRecord = sp.getBoolean("autoRecord", true) // 못 친 공을 자동으로 사진첩에 기록
     @Volatile var ballSet = sp.getBoolean("ballSet", true)    // 공을 알려 줬는지(기본: 흰 공)
     /** 코스별로 배운 '도착할 때 공 크기' (SizeMap.encode) */
     @Volatile var sizeMap: String = sp.getString("sizeMap", "") ?: ""
@@ -121,7 +122,7 @@ class Cfg(ctx: Context) {
             .putBoolean("sizeMode", sizeMode).putInt("radius", radius).putInt("target", target)
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
-            .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putBoolean("takeBalls", takeBalls)
+            .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putBoolean("takeBalls", takeBalls).putBoolean("autoRecord", autoRecord)
             .putString("sizeMap", sizeMap).putString("speedMap", speedMap)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()

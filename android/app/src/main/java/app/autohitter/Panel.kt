@@ -301,7 +301,8 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         // 볼 거르기: 게임이 볼일 때 공 올 자리를 초록 원으로 띄운다. 그 공은 치지 않고 보낸다.
         col.toggle("볼 거르기 (초록 원·네모 밖이면 안 침)", { cfg.takeBalls }) { cfg.takeBalls = it }
         col.gap(4)
-        col.addView(btn("📷 마지막 공 기록 저장", 12f) { svc.saveRecord() })
+        col.addView(btn("📷 최근 공 3개 기록 저장", 12f) { svc.saveRecord() })
+        col.toggle("못 친 공 자동 기록 (켤 때마다 ${CaptureService.AUTO_SAVE_MAX}장까지)", { cfg.autoRecord }) { cfg.autoRecord = it }
 
         col.gap(8)
         advBtn = btn("고급 설정 ▾", 12f) {
