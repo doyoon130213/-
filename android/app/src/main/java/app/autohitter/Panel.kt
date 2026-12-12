@@ -264,7 +264,10 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
 
         statusTv = text("", 12f, mut)
         col.addView(statusTv)
-        hintTv = text("", 12f, warn, true)
+        hintTv = text("", 12f, warn, true).apply {
+            // 자동 탭이 꺼져 있다는 안내를 누르면 켜는 화면을 연다.
+            setOnClickListener { if (TapService.instance == null) svc.openA11ySettings() }
+        }
         col.addView(hintTv)
         col.gap(6)
 
@@ -343,7 +346,9 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.toggle("노란 원 자리를 탭", { cfg.tapMarker }) { cfg.tapMarker = it }
         learnedTv = text("", 12f, mut)
         a.addView(learnedTv)
-        a.addView(btn("배운 것 지우기 (도착 크기·구속별 보정·새 기준)", 12f) { svc.clearLearned(); refresh() })
+        a.addView(btn("배운 것 지우기 (도착 크기·구속별 보정)", 12f) { svc.clearLearned(); refresh() })
+        // 1.11~1.13의 새 기준. 시뮬레이션에서는 투수 다리를 공으로 보고 일찍 치는 것을 막았지만, 실제 게임에서 공을 아예 못 치게 해서 기본은 끔.
+        a.toggle("투수 다리 거르기 (시험용 · 켜고 안 치면 끄세요)", { svc.newRulesOn }) { svc.setNewRules(it) }
 
         a.label("언제 탭할까")
         a.seg(listOf("공이 커지면", "지점에 도착"), { if (cfg.sizeMode) 0 else 1 }) { cfg.sizeMode = it == 0 }
@@ -394,7 +399,12 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
             return
         }
         when {
-            TapService.instance == null -> { svc.say("접근성 서비스를 켜야 탭할 수 있어요"); return }
+            TapService.instance == null -> {
+                // 앱을 지우고 다시 깔면 접근성 서비스가 꺼진다. 켜는 화면을 바로 열어 준다.
+                svc.say(CaptureService.A11Y_OFF_MSG, 6000)
+                svc.openA11ySettings()
+                return
+            }
         }
         if (svc.learning) svc.cancelLearn()
         svc.setEdit(GuideView.NONE)
@@ -405,7 +415,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
     /** 지금 해야 할 일 한 줄 (글, 색) */
     private fun nextStep(): Pair<String, Int> = when {
         svc.learning || svc.editMode() == GuideView.LEARN -> "공을 찾는 중… 공을 날아오게 하세요" to green
-        TapService.instance == null -> "접근성 서비스가 꺼져 있어요 (앱 첫 화면 2번)" to warn
+        TapService.instance == null -> "⚠ 자동 탭(접근성 서비스)이 꺼져 있어요 · 여기를 눌러 켜세요 (앱을 다시 깔면 꺼져요)" to warn
         svc.scanningZone() && !cfg.hasRegion() -> "① 타격 화면을 띄워 주세요 · 흰 네모(스트라이크 존)를 찾아 감지 영역으로 정해요" to warn
         !cfg.autoZone && !cfg.hasRegion() -> "① '감지 영역'으로 투수 손부터 공이 도착하는 곳까지 그려요" to warn
         !cfg.ballSet && !cfg.motion -> "② '공 자동 인식'으로 공을 알려 주세요" to warn
@@ -447,14 +457,30 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val n = svc.learnedCount
         val size = if (n == 0) "배운 도착 크기: 아직 없음 (노란 원이 뜨는 공을 치면 배워요)"
         else "배운 도착 크기: 공 ${n}개 (코스마다 따로 기억)"
-        return "$size\n구속별 보정: ${svc.speedLearned}\n새 기준: ${svc.rulesInfo}"
+        return "$size\n구속별 보정: ${svc.speedLearned}" + (if (svc.newRulesOn) "\n투수 다리 거르기: ${svc.rulesInfo}" else "")
     }
 
     fun status() {
         bubble?.let { b ->
             val busy = svc.learning || svc.editMode() == GuideView.LEARN
-            b.text = if (svc.active) "■" else if (busy) "…" else "⚙"
-            b.background = round(if (svc.active) green else bg, p(25), if (svc.active) Color.WHITE else line)
+            val a11yOff = TapService.instance == null
+            // 작동 중에는 지금까지 보낸 탭 수를 같이 보여 준다(접어 둔 채로도 탭을 하는지 알 수 있게).
+            // 자동 탭(접근성 서비스)이 꺼져 있으면 빨간 '!'로 바꾼다.
+            val t = when {
+                a11yOff -> "!"
+                svc.active -> "■\n${svc.taps}"
+                busy -> "…"
+                else -> "⚙"
+            }
+            if (b.text.toString() != t) {
+                b.text = t
+                b.textSize = if (svc.active && !a11yOff) 13f else 20f
+            }
+            b.background = when {
+                a11yOff -> round(red, p(25), Color.WHITE)
+                svc.active -> round(green, p(25), Color.WHITE)
+                else -> round(bg, p(25), line)
+            }
             return
         }
         if (panelView == null) return
@@ -463,7 +489,8 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val zn = if (!cfg.autoZone) "" else if (svc.zone() != null) " · 네모 ✓" else " · 네모 찾는 중"
         val info = svc.pitchInfo.let { if (it.isEmpty()) "" else "\n마지막 공: $it" } +
             svc.speedInfo.let { if (it.isEmpty()) "" else "\n$it" }
-        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk$zn · 탭 ${svc.taps} · ${svc.fps.toInt()}fps$info"
+        val cancelled = if (svc.tapsCancelled > 0) "(취소 ${svc.tapsCancelled})" else ""
+        statusTv.text = "$st · 공 ${if (svc.seen) "보임" else "없음"}$mk$zn · 탭 ${svc.taps}$cancelled · ${svc.fps.toInt()}fps$info"
         if (advancedOpen) learnedText().let { if (learnedTv.text.toString() != it) learnedTv.text = it }
         val (msg, color) = nextStep()
         if (hintTv.text.toString() != msg) {

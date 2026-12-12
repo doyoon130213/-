@@ -54,8 +54,11 @@ class Cfg(ctx: Context) {
     @Volatile var sizeMap: String = sp.getString("sizeMap", "") ?: ""
     /** 구속별 타이밍 보정에 쓰는 기록(SpeedMap.encode) */
     @Volatile var speedMap: String = sp.getString("speedMap", "") ?: ""
-    /** 안전장치가 끈 새 기준(Engine.rulesOffMask). '배운 것 지우기'로 다시 켠다. */
-    @Volatile var rulesOff = sp.getInt("rulesOff", 0)
+    /**
+     * 꺼 둔 새 기준(Engine.rulesOffMask, 1.11~1.13의 투수 다리 거르기 등). 1.14부터 기본은 모두 꺼짐이고
+     * 고급 설정에서 켤 수 있다(켜면 진짜 공을 막을 때 안전장치가 다시 끈다).
+     */
+    @Volatile var rulesOff = sp.getInt("rulesOff", NewRule.ALL)
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -95,6 +98,12 @@ class Cfg(ctx: Context) {
         if (sp.getInt("ver", 0) < 8) {
             autoZone = true
             sp.edit().putInt("ver", 8).apply()
+            save()
+        }
+        // 1.14 업데이트: 1.11~1.13의 새 기준(투수 다리 거르기 등)을 끈다. 1.12·1.13이 실제 게임에서 공을 아예 못 쳤다.
+        if (sp.getInt("ver", 0) < 9) {
+            rulesOff = NewRule.ALL
+            sp.edit().putInt("ver", 9).apply()
             save()
         }
     }

@@ -29,9 +29,19 @@ class TapService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun tap(x: Float, y: Float, holdMs: Long): Boolean {
+    /**
+     * (x, y)를 holdMs 동안 누른다. 보냈으면 true. done은 시스템이 그 탭을 끝까지 눌렀는지(false = 중간에 취소됨)를
+     * 메인 스레드에서 알려 준다(취소되면 게임에 탭이 안 들어간 것이라 화면에 알리려고).
+     */
+    fun tap(x: Float, y: Float, holdMs: Long, done: ((Boolean) -> Unit)? = null): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0, holdMs.coerceIn(1, 500))
-        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        val cb = done?.let { d ->
+            object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) = d(true)
+                override fun onCancelled(g: GestureDescription?) = d(false)
+            }
+        }
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), cb, null)
     }
 }

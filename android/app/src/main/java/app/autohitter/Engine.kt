@@ -15,6 +15,8 @@ data class TapPlan(val at: Double, val x: Float, val y: Float, val how: String)
 /**
  * 1.11~1.12에서 넣은 '공이 아니라고 거르는 기준'(1.10까지는 없던 것). 시뮬레이션으로만 맞춘 기준이라 실제 게임에서
  * 진짜 공을 막을 수 있어서, 엔진의 안전장치가 그런 기준을 끈다([Engine.rulesOffMask]).
+ * 1.12·1.13이 실제 게임에서 공을 아예 못 쳐서 1.14부터 앱에서는 기본으로 모두 끈다(고급 설정에서 켤 수 있다, [Cfg.rulesOff]).
+ * 엔진 자체의 기본값은 켬이다(시험에서 이 기준과 안전장치를 계속 확인하려고).
  *  - ORIGIN: 공이 배운 투수 손 자리에서 나오지 않았다
  *  - KEEP: 커지는 빠르기가 금방 줄었다(손 자리로 따질 수 없을 때만)
  *  - FAST: 던지고 나서 너무 빨리 도착 크기를 넘게 커진다(던진 때를 알 때만)
@@ -23,6 +25,11 @@ enum class NewRule(val label: String) {
     ORIGIN("나온 자리"), KEEP("커지는 빠르기"), FAST("너무 빨리 커짐");
 
     val bit get() = 1 shl ordinal
+
+    companion object {
+        /** 모든 새 기준(rulesOffMask로 쓰면 '모두 끔') */
+        val ALL: Int = values().fold(0) { m, r -> m or r.bit }
+    }
 }
 
 /** 엔진 설정 한 묶음. 길이는 모두 캡처 프레임 픽셀. 시간은 초. */
@@ -360,9 +367,14 @@ class Engine {
         @Synchronized get() = NewRule.values().filter { ruleOff[it.ordinal] }.sumOf { it.bit }
         @Synchronized set(v) { for (r in NewRule.values()) ruleOff[r.ordinal] = (v and r.bit) != 0 }
 
-    /** 새 기준을 모두 다시 켜고 센 것을 지운다('배운 것 지우기'). */
+    /** 새 기준을 모두 다시 켜고 센 것을 지운다. */
     @Synchronized fun clearRules() {
         ruleOff.fill(false)
+        resetStrikes()
+    }
+
+    /** 안전장치가 센 것만 지운다(켬·끔은 그대로). */
+    @Synchronized fun resetStrikes() {
         ruleStrikes.fill(0)
         ruleStrikeAt.fill(-1000)
         pendMask = 0

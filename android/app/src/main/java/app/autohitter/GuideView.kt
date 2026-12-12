@@ -53,6 +53,7 @@ class GuideView(private val svc: CaptureService) : View(svc) {
         color = 0xFFFFFFFF.toInt(); textSize = 14 * dp; textAlign = Paint.Align.CENTER; isFakeBoldText = true
     }
     private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE0141B22.toInt() }
+    private val warnBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xF0B3261E.toInt() }
 
     private var drag: RectF? = null
     private var downX = 0f
@@ -126,16 +127,37 @@ class GuideView(private val svc: CaptureService) : View(svc) {
             HIT -> "공을 칠 곳(탭할 곳)을 누르세요"
             COLOR -> "화면에 보이는 공을 누르세요"
             LEARN -> "공이 한 번 날아오게 해 주세요 (찾는 중…)"
-            else -> if (System.nanoTime() < svc.noticeUntilNs) svc.notice else null
+            else -> when {
+                System.nanoTime() < svc.noticeUntilNs -> svc.notice
+                // 자동 탭이 꺼져 있으면 칠 수 없으니 계속 띄워 둔다(설정 창을 접고 게임을 해도 보이게).
+                TapService.instance == null -> CaptureService.A11Y_OFF_MSG
+                else -> null
+            }
         }
-        if (msg != null) {
-            val cx = svc.screenW / 2f
-            val y = 110 * dp
-            val tw = min(textPaint.measureText(msg) + 32 * dp, svc.screenW - 16 * dp)
-            c.drawRoundRect(cx - tw / 2, y - 26 * dp, cx + tw / 2, y + 14 * dp, 12 * dp, 12 * dp, boxPaint)
-            c.drawText(msg, cx, y, textPaint)
-        }
+        if (msg != null) drawNotice(c, msg, if (msg == CaptureService.A11Y_OFF_MSG) warnBoxPaint else boxPaint)
         c.restore()
+    }
+
+    /** 화면 위쪽 가운데에 안내 글을 그린다. 폭이 좁은 화면(커버 화면)에서도 잘리지 않게 줄을 나눈다. */
+    private fun drawNotice(c: Canvas, msg: String, box: Paint) {
+        val cx = svc.screenW / 2f
+        val maxW = svc.screenW - 40 * dp
+        val lines = ArrayList<String>()
+        for (para in msg.split('\n')) {
+            var s = para
+            while (s.isNotEmpty() && lines.size < 6) {
+                var n = textPaint.breakText(s, true, maxW, null).coerceAtLeast(1)
+                // 낱말 중간에서 끊지 않도록 가능하면 띄어쓰기에서 나눈다
+                if (n < s.length) s.lastIndexOf(' ', n).let { if (it > n / 2) n = it + 1 }
+                lines.add(s.substring(0, n).trim())
+                s = s.substring(n).trimStart()
+            }
+        }
+        val lh = textPaint.textSize * 1.3f
+        val tw = min((lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f) + 32 * dp, svc.screenW - 16 * dp)
+        val top = 84 * dp
+        c.drawRoundRect(cx - tw / 2, top, cx + tw / 2, top + lines.size * lh + 16 * dp, 12 * dp, 12 * dp, box)
+        lines.forEachIndexed { i, s -> c.drawText(s, cx, top + 8 * dp + (i + 1) * lh - textPaint.textSize * 0.3f, textPaint) }
     }
 
     @SuppressLint("ClickableViewAccessibility")

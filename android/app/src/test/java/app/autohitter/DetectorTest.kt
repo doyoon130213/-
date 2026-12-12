@@ -994,6 +994,29 @@ class DetectorTest {
     }
 
     /**
+     * 1.14 앱 기본값(새 기준 모두 끔, [NewRule.ALL]): 1.12·1.13이 공을 막던 장면(노란 원이 늦게 사라짐, 공이 손에 가려 작게 나옴)에서도
+     * 첫 공부터 모두 친다(1.13은 안전장치가 기준을 끄기 전 처음 2~3구를 놓쳤다). 안전장치가 셀 것도 없다.
+     */
+    @Test
+    fun appDefaultRulesOffHitsFromFirstPitch() {
+        assertEquals(7, NewRule.ALL)
+        for (fps in listOf(30.0, 60.0)) {
+            for ((name, flight, make) in listOf(
+                Triple("원이 늦게 사라짐", 0.33) { e: Engine -> runGhostPitches(0.15, fps, rounds = 3, ghostLag = 0.08, flight = 0.33, engine = e) },
+                Triple("공이 가려져 나옴", 0.45) { e: Engine -> runGhostPitches(0.15, fps, rounds = 3, emDur = 0.12, occ0 = 0.4, engine = e) },
+            )) {
+                val eng = Engine().apply { rulesOffMask = NewRule.ALL }
+                val run = make(eng)
+                val info = "fps=$fps $name 새 기준: ${eng.rulesInfo()} taps=${run.taps}"
+                for (k in 0 until 9) assertEquals("$info pitch $k", 1, tapsFor(run.taps, k, flight))
+                assertEquals(info, 9, run.taps.size)
+                assertFalse(info, eng.rulesChanged)
+                assertFalse(info, eng.rulesInfo().contains("("))
+            }
+        }
+    }
+
+    /**
      * 안전장치: 공이 손에서 나올 때 처음 0.12초 동안 손에 가려 실제보다 작게(던진 순간 0.4배) 보이면, 그 뒤로 커지는 빠르기가
      * 처음보다 느려 보여 '커지는 빠르기' 기준이 진짜 공을 막는다(1.12는 시뮬레이션에서 이런 공을 대부분 못 치거나 늦게 쳤다).
      * 그렇게 막혀 못 치거나 늦게 친 공이 두 번 나오면 그 기준을 끄고, 그 뒤로는 다 친다.

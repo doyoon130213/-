@@ -2,6 +2,7 @@ package app.autohitter
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -86,7 +87,7 @@ class MainActivity : Activity() {
         overlayState.text = if (ov) "✓ 허용됨" else "아직 허용되지 않음"
         overlayState.setTextColor(if (ov) 0xFF6BE39A.toInt() else 0xFFFFB4A8.toInt())
         val a11y = a11yEnabled()
-        a11yState.text = if (a11y) "✓ 켜짐" else "아직 꺼져 있음"
+        a11yState.text = if (a11y) "✓ 켜짐" else "꺼져 있음 · 꺼져 있으면 공을 봐도 못 쳐요 (앱을 다시 깔면 꺼져요)"
         a11yState.setTextColor(if (a11y) 0xFF6BE39A.toInt() else 0xFFFFB4A8.toInt())
         runBtn.text = if (CaptureService.instance != null) "■ 실행 중지" else "▶ 실행하기"
     }
@@ -107,8 +108,28 @@ class MainActivity : Activity() {
             return
         }
         if (!a11yEnabled()) {
-            Toast.makeText(this, "2번 접근성 서비스를 켜야 탭할 수 있어요. 설정 창은 먼저 띄울게요.", Toast.LENGTH_LONG).show()
+            // 앱을 지우고 다시 깔면 접근성 서비스가 꺼진다. 꺼진 채로 실행하면 공을 봐도 못 치므로 먼저 켜게 한다.
+            AlertDialog.Builder(this)
+                .setTitle("자동 탭이 꺼져 있어요")
+                .setMessage(
+                    "접근성 서비스 '공 자동 타격기 (자동 탭)'이 꺼져 있으면 공을 봐도 탭하지 못해요. " +
+                        "앱을 지우고 다시 깔면 꺼져요.\n\n" +
+                        "설정 > 접근성 > 설치된 앱 > 공 자동 타격기 (자동 탭)을 켜 주세요.\n" +
+                        "스위치가 안 켜지면 '앱 정보' > 오른쪽 위 ⋮ > '제한된 설정 허용'을 먼저 누르세요.",
+                )
+                .setPositiveButton("접근성 설정 열기") { _, _ -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                .setNeutralButton("앱 정보") { _, _ ->
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+                .setNegativeButton("그래도 실행") { _, _ -> startCapture() }
+                .show()
+            return
         }
+        startCapture()
+    }
+
+    /** 화면 녹화 허락을 받아 실행한다. */
+    private fun startCapture() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {

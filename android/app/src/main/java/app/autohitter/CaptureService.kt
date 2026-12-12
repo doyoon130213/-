@@ -40,6 +40,8 @@ class CaptureService : Service() {
         @Volatile var instance: CaptureService? = null
         /** 켤 때마다 자동으로 저장할 '못 친 공' 기록 수 */
         const val AUTO_SAVE_MAX = 5
+        /** 접근성 서비스(자동 탭)가 꺼져 있을 때 게임 화면에 띄우는 안내 */
+        const val A11Y_OFF_MSG = "⚠ 자동 탭(접근성 서비스)이 꺼져 있어서 못 쳐요 · 앱 첫 화면 2번에서 켜 주세요"
     }
 
     lateinit var cfg: Cfg
@@ -73,6 +75,7 @@ class CaptureService : Service() {
     val speedLearned get() = engine.speeds.describe()
     val rulesInfo get() = engine.rulesInfo()
     @Volatile var taps = 0; private set
+    @Volatile var tapsCancelled = 0; private set         // 보냈는데 시스템이 중간에 취소한 탭 수(게임에 안 들어감)
     private var autoSaved = 0       // 이번에 켠 뒤 자동으로 저장한 '못 친 공' 기록 수
     @Volatile var tapFailed = false; private set
     @Volatile var lastBall: Ball? = null; private set   // 화면 좌표
@@ -366,7 +369,10 @@ class CaptureService : Service() {
         val ec = engineCfg(s, w, h, learning)
         val plan = engine.frame(px, stride, rx, ry, rw, rh, ts, System.nanoTime() / 1e9, ec, active && !learning)
         rec.add(px, stride, rx, ry, rw, rh, ts, engine, plan, ec.targetD / 2f)
-        rec.takeMissed()?.let { if (active && !learning) autoSaveMissed(it) }
+        rec.takeMissed()?.let {
+            // 공이나 투구 원을 봤는데 치지도 거르지도 않았다: 까닭을 게임 화면에 띄운다(기록으로 저장하면 그 안내까지 함께).
+            if (active && !learning && !autoSaveMissed(it)) say("이번 공: ${it.result}", 5000)
+        }
         lastBall = engine.lastBall?.let { Ball(it.x / s, it.y / s, it.r / s) }
         if (learning) {
             learn(stride, w, h, ts, s, rx, ry, rw, rh)
@@ -378,7 +384,8 @@ class CaptureService : Service() {
         val hold = c.hold.toLong()
         val delay = ((plan.at - System.nanoTime() / 1e9) * 1000).toLong().coerceAtLeast(0)
         tapHandler.postDelayed({
-            val ok = TapService.instance?.tap(x, y, hold) == true
+            val tapper = TapService.instance
+            val ok = tapper?.tap(x, y, hold) { done -> if (!done) onTapCancelled() } == true
             if (ok) {
                 taps++
                 lastTapNs = System.nanoTime()
@@ -386,6 +393,8 @@ class CaptureService : Service() {
                 lastTapY = y
             } else {
                 tapFailed = true
+                // 칠 때가 됐는데 탭을 못 보냈다: 게임 화면에서 바로 보이게 알린다(설정 창은 접혀 있을 때가 많다).
+                say(if (tapper == null) A11Y_OFF_MSG else "탭을 못 보냈어요 · 접근성 서비스(자동 탭)를 껐다가 다시 켜 주세요", 6000)
             }
         }, delay)
     }
@@ -476,6 +485,21 @@ class CaptureService : Service() {
         noticeUntilNs = System.nanoTime() + ms * 1_000_000
     }
 
+    /** 접근성 설정 화면을 연다(자동 탭이 꺼져 있을 때). 게임 위에 떠 있는 창이 있어서 서비스에서도 열 수 있다. */
+    fun openA11ySettings() {
+        try {
+            startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+            say("설정 > 접근성 > 설치된 앱 > '공 자동 타격기 (자동 탭)'을 켜 주세요", 6000)
+        }
+    }
+
+    /** 보낸 탭을 시스템이 중간에 취소했다(게임에 탭이 안 들어감). 메인 스레드에서 불린다. */
+    private fun onTapCancelled() {
+        tapsCancelled++
+        say("탭이 중간에 취소됐어요(${tapsCancelled}번) · 화면을 만지고 있었다면 손을 떼 주세요", 5000)
+    }
+
     /** 탭할 곳. 따로 정하지 않았으면 화면 가운데. */
     fun hitPoint(): Pair<Float, Float> =
         if (cfg.hasHit()) cfg.hitX to cfg.hitY else screenW / 2f to screenH / 2f
@@ -552,23 +576,28 @@ class CaptureService : Service() {
         }
     }
 
-    /** 공이나 투구 원을 봤는데 치지도 볼로 거르지도 않은 공을 자동으로 사진첩에 저장한다(켤 때마다 AUTO_SAVE_MAX장까지). */
-    private fun autoSaveMissed(p: Recorder.Pitch) {
-        if (!cfg.autoRecord || autoSaved >= AUTO_SAVE_MAX) return
+    /**
+     * 공이나 투구 원을 봤는데 치지도 볼로 거르지도 않은 공을 자동으로 사진첩에 저장한다(켤 때마다 AUTO_SAVE_MAX장까지).
+     * 저장하기로 했으면 true(저장이 끝나면 그 공의 결과와 함께 알린다).
+     */
+    private fun autoSaveMissed(p: Recorder.Pitch): Boolean {
+        if (!cfg.autoRecord || autoSaved >= AUTO_SAVE_MAX) return false
         autoSaved++
         val k = autoSaved
         val head = recordHeader("못 친 공 자동 기록 $k/$AUTO_SAVE_MAX · 이 공: ${p.result}")
+        say("이번 공: ${p.result}", 5000)
         Thread {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
                 val bmp = RecordSheet.render(p.shots, head)
                 val where = RecordSheet.save(this, bmp, "_miss$k")
                 bmp.recycle()
-                say("못 친 공을 기록했어요 ($where, $k/$AUTO_SAVE_MAX)", 4000)
+                say("이번 공: ${p.result}\n사진첩에 기록했어요 ($where, $k/$AUTO_SAVE_MAX)", 6000)
             } catch (e: Throwable) {
                 say("기록 저장 실패: ${e.message}", 5000)
             }
         }.start()
+        return true
     }
 
     private fun recordHeader(pitchLine: String?): List<String> {
@@ -601,11 +630,21 @@ class CaptureService : Service() {
     fun clearLearned() {
         engine.sizes.clear()
         engine.speeds.clear()
-        engine.clearRules()
-        cfg.rulesOff = 0
-        cfg.save()
-        say("배운 도착 크기와 구속별 보정을 지우고, 꺼졌던 새 기준을 다시 켰어요")
+        engine.resetStrikes()
+        say("배운 도착 크기와 구속별 보정을 지웠어요")
     }
+
+    /** 새 기준(1.11~1.13의 투수 다리 거르기 등)을 모두 켜거나 끈다. 1.14부터 기본은 끔. */
+    fun setNewRules(on: Boolean) {
+        cfg.rulesOff = if (on) 0 else NewRule.ALL
+        cfg.save()
+        engine.rulesOffMask = cfg.rulesOff
+        engine.resetStrikes()
+        say(if (on) "투수 다리 거르기를 켰어요 · 공을 안 치면 다시 끄세요" else "투수 다리 거르기를 껐어요", 4000)
+    }
+
+    /** 새 기준 가운데 하나라도 켜져 있는지 */
+    val newRulesOn get() = cfg.rulesOff != NewRule.ALL
 
     /** 안전장치가 새 기준을 껐으면 저장하고(다시 켜도 꺼진 채로) 알린다. */
     private fun saveRules() {
