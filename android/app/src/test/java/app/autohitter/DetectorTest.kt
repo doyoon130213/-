@@ -2,6 +2,7 @@ package app.autohitter
 
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -387,6 +388,9 @@ class DetectorTest {
      * rounds: 공 3개를 이만큼 되풀이한다(k번째 공은 GHOST_PITCHES[k % 3]).
      * leg: 이 번호의 공은 던질 때 도착 자리 옆에서 투수 다리 같은 하얀 것이 드러나 커지는데, 커지는 빠르기가 금방 준다.
      * flash: 이 번호의 공은 던지기 바로 전 한 장에만 공 출발점 옆에서 하얀 조각이 반짝인다.
+     * ghostLag: 노란 원이 공을 던지고도 이만큼(초) 더 떠 있다가 사라진다(엔진은 원이 사라진 때를 던진 때로 본다). lagOnly: 이 번호의 공만(없으면 모두).
+     * emDur, occ0: 공이 손에서 나올 때 처음 emDur초 동안 실제보다 작게 보인다(던진 순간 occ0배에서 차츰 제 크기로, 손에 가려진 것처럼).
+     * engine: 이어서 쓸 엔진(앞 시험의 상태를 이어받을 때).
      */
     private fun runGhostPitches(
         offset: Double, fps: Double, breakX: Double = 0.0,
@@ -394,7 +398,8 @@ class DetectorTest {
         zone: Zone? = null, blob: Boolean = false, noCircle: Set<Int> = emptySet(), noBall: Set<Int> = emptySet(),
         clutter: Int = 0, ballColor: ((Double) -> Int)? = null, redTint: Boolean = false, blobAtArrival: Boolean = false,
         blobGrow: Double = 0.12, decel: Double = 0.0, flight: Double = 0.45, rounds: Int = 1, bodyFrom: Int = -1,
-        leg: Set<Int> = emptySet(), flash: Set<Int> = emptySet(),
+        leg: Set<Int> = emptySet(), flash: Set<Int> = emptySet(), ghostLag: Double = 0.0, emDur: Double = 0.0, occ0: Double = 1.0,
+        engine: Engine? = null, lagOnly: Set<Int>? = null,
     ): GhostRun {
         val w = 300; val h = 400
         val cfg = EngineCfg(
@@ -403,7 +408,7 @@ class DetectorTest {
             useMarker = true, tapMarker = true, curve = true, offset = offset, cooldown = 0.8, unit = 300f,
             takeBalls = takeBalls, zone = zone,
         )
-        val eng = Engine()
+        val eng = engine ?: Engine()
         val rec = Recorder()
         val taps = ArrayList<TapPlan>()
         val flights = ArrayList<Double>()
@@ -423,7 +428,8 @@ class DetectorTest {
             }
             // 노란 원(0xAABBGGRR = R E0, G BC, B 2A), 볼이면 초록 원(R 40, G D0, B 50)
             val ghostCol = if (k in green) GREEN_GHOST else 0xFF2ABCE0.toInt()
-            if (!redTint && lt in 0.3..1.0 && k !in noCircle) disk(ax, ay, ar, ghostCol)
+            val lag = if (lagOnly == null || k in lagOnly) ghostLag else 0.0
+            if (!redTint && lt in 0.3..(1.0 + lag) && k !in noCircle) disk(ax, ay, ar, ghostCol)
             if (blob) disk(270.0, 30.0, 8.0, GREEN_GHOST)
             // 던지기 전에 원근으로 커지며 다가오는 하얀 것(투수 몸 등): 원이 떠 있으니 공이 아니다
             if (fake && lt in 0.35..0.95) {
@@ -471,7 +477,8 @@ class DetectorTest {
                     val f = (7.0 / z - 1) / 6.0
                     val bx = x0 + (ax - breakX - x0) * f + breakX * f * s * s * s
                     val by = y0 + (ay - y0) * f
-                    val br = ar / z
+                    val el = lt - 1.0
+                    val br = ar / z * (if (el < emDur) occ0 + (1 - occ0) * el / emDur else 1.0)
                     if (ballColor == null) disk(bx, by, br, 0xFFFAFAFA.toInt())
                     else for (y in (by - br).toInt()..(by + br).toInt()) for (x in (bx - br).toInt()..(bx + br).toInt()) {
                         if (x !in 0 until w || y !in 0 until h) continue
@@ -486,7 +493,7 @@ class DetectorTest {
                 val v = px[i]
                 px[i] = rgba(132 + 39 * (v and 255) / 100, 4 + 72 * ((v shr 8) and 255) / 100, 8 + 67 * ((v shr 16) and 255) / 100)
             }
-            if (redTint && lt in 0.3..1.0 && k !in noCircle) disk(ax, ay, ar, ghostCol)
+            if (redTint && lt in 0.3..(1.0 + lag) && k !in noCircle) disk(ax, ay, ar, ghostCol)
             val plan = eng.frame(px, w, 0, 0, w, h, t, t + 0.01, cfg, true)
             plan?.let { taps.add(it) }
             rec.add(px, w, 0, 0, w, h, t, eng, plan, cfg.targetD / 2f)
@@ -594,7 +601,9 @@ class DetectorTest {
     @Test
     fun engineIgnoresFastGrowingBlobAtArrival() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, blobAtArrival = true).taps
+            val run = runGhostPitches(0.15, fps, blobAtArrival = true)
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
@@ -610,7 +619,9 @@ class DetectorTest {
     @Test
     fun engineIgnoresQuickGrowingBlobAtArrival() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, blobAtArrival = true, blobGrow = 0.155).taps
+            val run = runGhostPitches(0.15, fps, blobAtArrival = true, blobGrow = 0.155)
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
@@ -624,7 +635,9 @@ class DetectorTest {
     @Test
     fun engineHitsSlowBreakingBall() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, flight = 0.85, decel = 0.12, breakX = 30.0).taps
+            val run = runGhostPitches(0.15, fps, flight = 0.85, decel = 0.12, breakX = 30.0)
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.85 - 0.15, tp.at, 0.03)
@@ -642,7 +655,9 @@ class DetectorTest {
     @Test
     fun engineIgnoresLegWithFadingGrowth() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, rounds = 2, noCircle = setOf(3, 4, 5), leg = (0..5).toSet()).taps
+            val run = runGhostPitches(0.15, fps, rounds = 2, noCircle = setOf(3, 4, 5), leg = (0..5).toSet())
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             assertEquals("fps=$fps taps=$taps", 6, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
@@ -659,7 +674,9 @@ class DetectorTest {
     @Test
     fun engineIgnoresBodyBlobWhileSlowBallFar() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, flight = 0.85, rounds = 2, bodyFrom = GHOST_PITCHES.size).taps
+            val run = runGhostPitches(0.15, fps, flight = 0.85, rounds = 2, bodyFrom = GHOST_PITCHES.size)
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size * 2, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.85 - 0.15, tp.at, 0.03)
@@ -674,7 +691,9 @@ class DetectorTest {
     @Test
     fun engineLearnsHandWithoutCircle() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, flight = 0.85, rounds = 2, bodyFrom = GHOST_PITCHES.size, noCircle = setOf(0, 1, 2)).taps
+            val run = runGhostPitches(0.15, fps, flight = 0.85, rounds = 2, bodyFrom = GHOST_PITCHES.size, noCircle = setOf(0, 1, 2))
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             val late = taps.filter { it.at > GHOST_CYC * GHOST_PITCHES.size }
             assertEquals("fps=$fps taps=$taps", GHOST_PITCHES.size, late.size)
             for ((j, tp) in late.withIndex()) {
@@ -692,7 +711,9 @@ class DetectorTest {
     @Test
     fun engineIgnoresStrayPointBeforeRelease() {
         for (fps in listOf(30.0, 60.0)) {
-            val taps = runGhostPitches(0.15, fps, rounds = 2, noCircle = setOf(3, 4, 5), flash = setOf(3, 4, 5)).taps
+            val run = runGhostPitches(0.15, fps, rounds = 2, noCircle = setOf(3, 4, 5), flash = setOf(3, 4, 5))
+            val taps = run.taps
+            assertRulesOn(run.eng, "fps=$fps")
             assertEquals("fps=$fps taps=$taps", 6, taps.size)
             for ((i, tp) in taps.withIndex()) {
                 assertEquals("fps=$fps pitch $i ${tp.how}", i * GHOST_CYC + 1.45 - 0.15, tp.at, 0.03)
@@ -934,6 +955,91 @@ class DetectorTest {
             val taps = runGhostPitches(0.15, fps, takeBalls = balls, blob = true).taps
             assertEquals("fps=$fps 볼 거르기=$balls taps=$taps", GHOST_PITCHES.size, taps.size)
             for ((i, tp) in taps.withIndex()) assertEquals("fps=$fps pitch $i", i * GHOST_CYC + 1.30, tp.at, 0.03)
+        }
+    }
+
+    /** 새 기준이 하나도 꺼지지 않았다(공이 아닌 것을 제대로 막는 장면에서 안전장치가 기준을 끄면 안 된다). */
+    private fun assertRulesOn(eng: Engine, msg: String) =
+        assertTrue("$msg 새 기준: ${eng.rulesInfo()}", NewRule.values().none { eng.ruleIsOff(it) })
+
+    /** k번째 공(던진 뒤 flight초에 도착)을 던진 뒤부터 도착 + 0.03초 사이에 친 탭 수 */
+    private fun tapsFor(taps: List<TapPlan>, k: Int, flight: Double) =
+        taps.count { it.at >= k * GHOST_CYC + 1.0 && it.at <= k * GHOST_CYC + 1.0 + flight + 0.03 }
+
+    /**
+     * 안전장치: 노란 원이 공을 던지고도 0.08초 더 떠 있다가 사라지면(엔진은 원이 사라진 때를 던진 때로 본다)
+     * 빠른 공(0.33초에 도착)이 '던지고 0.3초도 안 돼 크게 커지는' 것으로 보여 '너무 빨리 커짐' 기준이 진짜 공을 모두 막는다
+     * (1.12는 이 장면에서 하나도 못 쳤다: 사용자가 겪은 '아예 안 침'과 같다).
+     * 그렇게 막혀 못 친 공이 두 번 나오면 그 기준만 끄고, 그 뒤로는 다 친다(늦게 사라진 원 탓에 조금 늦을 수는 있다).
+     * 꺼진 기준은 앱이 저장했다가 다시 켤 때 돌려주고, '배운 것 지우기'로 다시 켠다.
+     */
+    @Test
+    fun engineValveTurnsOffFastRuleWhenCircleVanishesLate() {
+        for (fps in listOf(30.0, 60.0)) {
+            val run = runGhostPitches(0.15, fps, rounds = 3, ghostLag = 0.08, flight = 0.33)
+            val eng = run.eng
+            val info = "fps=$fps 새 기준: ${eng.rulesInfo()} taps=${run.taps}"
+            assertTrue(info, eng.ruleIsOff(NewRule.FAST))
+            assertFalse(info, eng.ruleIsOff(NewRule.ORIGIN))
+            assertFalse(info, eng.ruleIsOff(NewRule.KEEP))
+            assertTrue(info, eng.rulesChanged && eng.notice.contains(NewRule.FAST.label))
+            for (k in 2 until 9) assertEquals("$info pitch $k", 1, tapsFor(run.taps, k, 0.33))
+            assertEquals(info, run.taps.size, (0 until 9).sumOf { tapsFor(run.taps, it, 0.33) })
+            val e2 = Engine()
+            e2.rulesOffMask = eng.rulesOffMask
+            assertTrue(e2.ruleIsOff(NewRule.FAST) && !e2.ruleIsOff(NewRule.KEEP) && !e2.ruleIsOff(NewRule.ORIGIN))
+            e2.clearRules()
+            assertRulesOn(e2, "지운 뒤")
+        }
+    }
+
+    /**
+     * 안전장치: 공이 손에서 나올 때 처음 0.12초 동안 손에 가려 실제보다 작게(던진 순간 0.4배) 보이면, 그 뒤로 커지는 빠르기가
+     * 처음보다 느려 보여 '커지는 빠르기' 기준이 진짜 공을 막는다(1.12는 시뮬레이션에서 이런 공을 대부분 못 치거나 늦게 쳤다).
+     * 그렇게 막혀 못 치거나 늦게 친 공이 두 번 나오면 그 기준을 끄고, 그 뒤로는 다 친다.
+     */
+    @Test
+    fun engineValveTurnsOffKeepRuleWhenBallHiddenAtRelease() {
+        for (fps in listOf(30.0, 60.0)) {
+            val run = runGhostPitches(0.15, fps, rounds = 3, emDur = 0.12, occ0 = 0.4)
+            val eng = run.eng
+            val info = "fps=$fps 새 기준: ${eng.rulesInfo()} taps=${run.taps}"
+            assertTrue(info, eng.ruleIsOff(NewRule.KEEP))
+            assertFalse(info, eng.ruleIsOff(NewRule.FAST))
+            for (k in 3 until 9) assertEquals("$info pitch $k", 1, tapsFor(run.taps, k, 0.45))
+            assertEquals(info, run.taps.size, (0 until 9).sumOf { tapsFor(run.taps, it, 0.45) })
+        }
+    }
+
+    /**
+     * 안전장치는 최근 공 5개 안에서 두 번 세어질 때만 기준을 끈다: 가끔 한 번씩 세어지는 것(볼을 막아 안 친 것도 '못 친 공'으로 세어진다)이
+     * 오래 쌓여 기준을 끄지 않게. 원이 늦게 사라져 '너무 빨리 커짐'에 막히는 공이 여섯 개 걸러 한 번이면 끄지 않고, 두 개 걸러 한 번이면 끈다.
+     */
+    @Test
+    fun engineValveForgetsOldStrikes() {
+        for (fps in listOf(30.0, 60.0)) {
+            val sparse = runGhostPitches(0.15, fps, rounds = 4, ghostLag = 0.08, flight = 0.33, lagOnly = setOf(0, 6))
+            assertRulesOn(sparse.eng, "fps=$fps 여섯 개 걸러")
+            assertEquals("fps=$fps taps=${sparse.taps}", 10, (0 until 12).count { tapsFor(sparse.taps, it, 0.33) == 1 })
+            val dense = runGhostPitches(0.15, fps, rounds = 4, ghostLag = 0.08, flight = 0.33, lagOnly = setOf(0, 2))
+            assertTrue("fps=$fps 두 개 걸러 ${dense.eng.rulesInfo()}", dense.eng.ruleIsOff(NewRule.FAST))
+            assertEquals("fps=$fps taps=${dense.taps}", 10, (0 until 12).count { tapsFor(dense.taps, it, 0.33) == 1 })
+        }
+    }
+
+    /** 새 기준에 막혀 못 친 공은 기록에 어떤 기준이 막았는지(그 값까지) 남고, 막힌 공도 그림에 그려진다(빨간 주황 원·'막힘'). */
+    @Test
+    fun recordShowsWhichNewRuleBlockedBall() {
+        val run = runGhostPitches(0.15, 30.0, ghostLag = 0.08, flight = 0.33)
+        val ps = run.rec.pitches()
+        val missed = ps.filter { it.missed }
+        assertTrue("pitches=${ps.map { it.result }}", missed.isNotEmpty())
+        for (p in missed) {
+            assertTrue(p.result, p.result.contains("새 기준(${NewRule.FAST.label}: 던지고 "))
+            val b = p.shots.filter { it.blocked }
+            assertTrue(p.result, b.isNotEmpty() && b.all { it.ball != null })
+            val pl = SheetPlan(p.shots, 0)
+            assertTrue(pl.sel.filter { it.blocked }.all { pl.label(it).contains("막힘") })
         }
     }
 

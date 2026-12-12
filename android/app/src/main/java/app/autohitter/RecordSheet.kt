@@ -18,7 +18,8 @@ import java.util.Locale
 
 /**
  * 마지막 공 기록을 한 장짜리 그림(프레임을 시간 순으로 바둑판처럼)으로 만들어 사진첩에 저장한다.
- * 칸마다: 탭 시각 기준 시간(ms), 공으로 본 것(초록 원), 공 후보(회색 원), 노란 원(노랑), 목표(주황 +), 탭(빨간 테두리).
+ * 칸마다: 탭 시각 기준 시간(ms), 공으로 본 것(초록 원), 공 같지만 새 기준에 막혀 안 친 것(빨간 주황 원),
+ * 공 후보(회색 원), 노란 원(노랑), 목표(주황 +), 탭(빨간 테두리).
  */
 object RecordSheet {
     fun render(shots: List<Recorder.Shot>, header: List<String>): Bitmap {
@@ -34,6 +35,7 @@ object RecordSheet {
         val stroke = { col: Int, wdt: Float -> Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = col; strokeWidth = wdt } }
         val pCand = stroke(0xFF9AA4AE.toInt(), 1.5f)
         val pBall = stroke(0xFF3DFF7A.toInt(), 3f)
+        val pBlocked = stroke(0xFFFF5A36.toInt(), 3f)  // 새 기준에 막혀 안 친 공
         val pRaw = stroke(0xFFFFE033.toInt(), 2.5f)
         val pRawBall = stroke(0xFFC77DFF.toInt(), 2.5f)   // 초록 원(볼)은 보라로(초록은 '공으로 본 것')
         val pTgt = stroke(0xFFFF9A2E.toInt(), 2.5f)
@@ -60,7 +62,7 @@ object RecordSheet {
                 val x = pl.sx(i, s, it.x); val y = pl.sy(i, s, it.y); val d = 10f
                 c.drawLine(x - d, y, x + d, y, pTgt); c.drawLine(x, y - d, x, y + d, pTgt)
             }
-            s.ball?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r) + 5, pBall) }
+            s.ball?.let { c.drawCircle(pl.sx(i, s, it.x), pl.sy(i, s, it.y), pl.sr(s, it.r) + 5, if (s.blocked) pBlocked else pBall) }
             c.restore()
             if (s === pl.tapShot) c.drawRect(x0 + 3, y0 + 3, x0 + pl.tw - 3, y0 + pl.th - 3, pTap)
             c.drawText(pl.label(s), x0 + 4, y0 - 8, small)

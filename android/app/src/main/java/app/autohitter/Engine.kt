@@ -12,6 +12,19 @@ import kotlin.math.sqrt
 /** 탭 예약: at = 탭할 시각(초, nanoTime 기준), x/y = 캡처 프레임 좌표, how = 무엇을 기준으로 잡았는지 */
 data class TapPlan(val at: Double, val x: Float, val y: Float, val how: String)
 
+/**
+ * 1.11~1.12에서 넣은 '공이 아니라고 거르는 기준'(1.10까지는 없던 것). 시뮬레이션으로만 맞춘 기준이라 실제 게임에서
+ * 진짜 공을 막을 수 있어서, 엔진의 안전장치가 그런 기준을 끈다([Engine.rulesOffMask]).
+ *  - ORIGIN: 공이 배운 투수 손 자리에서 나오지 않았다
+ *  - KEEP: 커지는 빠르기가 금방 줄었다(손 자리로 따질 수 없을 때만)
+ *  - FAST: 던지고 나서 너무 빨리 도착 크기를 넘게 커진다(던진 때를 알 때만)
+ */
+enum class NewRule(val label: String) {
+    ORIGIN("나온 자리"), KEEP("커지는 빠르기"), FAST("너무 빨리 커짐");
+
+    val bit get() = 1 shl ordinal
+}
+
 /** 엔진 설정 한 묶음. 길이는 모두 캡처 프레임 픽셀. 시간은 초. */
 data class EngineCfg(
     val find: FindParams,
@@ -275,6 +288,28 @@ class Engine {
     private var followRaw = 0.0             // 탭할 때 예측한 도착 시각(구속 보정 전)
     private var followRel = -10.0           // 그 공을 던진 시각
     private var followUntil = 0.0
+
+    // 새 기준 안전장치([NewRule]). 1.10 기준으로는 공이라 지금 쳤을 궤적(이하 '막힌 궤적')을 새 기준이 막았는데,
+    // 그 공을 끝내 못 쳤거나 그 궤적을 나중에 늦게 쳤으면 막은 기준 탓으로 센다. 최근 공 몇 개 안에서([STRIKE_SPAN])
+    // VALVE_STRIKES번 세어지면 그 기준을 끈다.
+    // (1.12는 실제 게임에서 아예 안 치게 됐는데, 시뮬레이션에서는 공이 손에서 나올 때 몇 장 동안 실제보다 작게 보이면
+    //  '커지는 빠르기' 기준이 진짜 공을 끝까지 막았다. 그런 기준이 계속 공을 못 치게 하지 않으려는 것)
+    private val ruleStrikes = IntArray(NewRule.values().size)
+    private val ruleStrikeAt = IntArray(NewRule.values().size) { -1000 }   // 마지막으로 센 때(judged 번호)
+    private val ruleOff = BooleanArray(NewRule.values().size)
+    private var judged = 0                  // 결과가 난 공 수: 친 공, 볼로 거른 공, 새 기준에 막혀 못 친 공
+    private var shadow: Tracker? = null     // 이번 프레임의 막힌 궤적 가운데 가장 공다운 것
+    private var pendMask = 0                // 1.10이라면 쳤을 때 막고 있던 기준들(결과를 기다리는 중)
+    private var pendTrack: Tracker? = null
+    private var pendAt = 0.0                // 1.10이라면 탭했을 시각
+    private var pendUntil = 0.0             // 이때까지 아무 공도 못 치면 못 친 것으로 센다
+    private var pendQuiet = 0.0             // 이때까지는 새로 세지 않는다(공 하나에 한 번)
+    /** 안전장치가 새 기준을 껐다(앱이 저장하고 알린다). 앱이 읽고 false로 돌린다. */
+    @Volatile var rulesChanged = false
+    @Volatile var notice: String = ""; private set
+    /** 막힌 궤적의 이번 프레임 자리(기록용, 없으면 null) */
+    @Volatile var blockedBall: Ball? = null; private set
+
     var speedCorrection = true                                  // 구속별 보정을 쓸지(시험용으로 끌 수 있게)
     var zonePathTol = ZONE_PATH_TOL                             // 원 없이 궤적으로 볼을 가를 때 여유(네모 폭에 대한 비율, 시험용으로 바꿀 수 있게)
     var aimEarlySig = AIM_EARLY_SIG                             // 볼 판정용 자리를 얼마나 이르게 잡을지(시험용으로 바꿀 수 있게)
@@ -314,6 +349,33 @@ class Engine {
         staticMk.clear()
         releaseTs = -10.0
         follow = null
+        shadow = null
+        pendMask = 0
+        pendTrack = null
+        blockedBall = null
+    }
+
+    /** 꺼진 새 기준(NewRule.bit 묶음). 앱 설정에 저장했다가 켤 때 돌려준다. */
+    var rulesOffMask: Int
+        @Synchronized get() = NewRule.values().filter { ruleOff[it.ordinal] }.sumOf { it.bit }
+        @Synchronized set(v) { for (r in NewRule.values()) ruleOff[r.ordinal] = (v and r.bit) != 0 }
+
+    /** 새 기준을 모두 다시 켜고 센 것을 지운다('배운 것 지우기'). */
+    @Synchronized fun clearRules() {
+        ruleOff.fill(false)
+        ruleStrikes.fill(0)
+        ruleStrikeAt.fill(-1000)
+        pendMask = 0
+        pendTrack = null
+    }
+
+    fun ruleIsOff(r: NewRule) = ruleOff[r.ordinal]
+
+    /** 사람이 읽는 상태: 기준마다 켬/꺼짐과 진짜 공을 막은 것으로 센 수(꺼진 기준은 끌 때까지 센 수, 켠 기준은 최근 것만) */
+    @Synchronized fun rulesInfo(): String = NewRule.values().joinToString(" · ") {
+        val i = it.ordinal
+        val n = if (ruleOff[i] || judged - ruleStrikeAt[i] <= STRIKE_SPAN) ruleStrikes[i] else 0
+        "${it.label} ${if (ruleOff[i]) "꺼짐" else "켬"}" + (if (n > 0) "($n)" else "")
     }
 
     fun frame(px: IntArray, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, ts: Double, now: Double, c: EngineCfg, active: Boolean): TapPlan? {
@@ -323,6 +385,8 @@ class Engine {
         }
         lastTs = ts
         unitNow = c.unit.toDouble()
+        settlePending(now)
+        blockedBall = null
 
         if (c.useMarker) watchMarker(px, stride, rx, ry, rw, rh, ts, c) else rawMarker = null
         // 진한 원은 공을 던질 때 사라지고 공은 1초 안에 도착하므로 1.5초까지만, 큰 원은 3초까지 쓴다.
@@ -358,11 +422,19 @@ class Engine {
             if (!isBall) markerOnTs = ts
         }
 
-        if (cur == null) return null
-        val plan = if (c.sizeMode) planApproach(cur, g, h, c) else plan2D(cur, target, c)
-        pitchInfo = "공 ${cur.size}번 봄 · 지름 ${(cur.maxR() * 2).toInt()}px" +
+        val plan = when {
+            cur == null -> null
+            c.sizeMode -> planApproach(cur, g, h, c)
+            else -> plan2D(cur, target, c)
+        }
+        if (cur != null) pitchInfo = "공 ${cur.size}번 봄 · 지름 ${(cur.maxR() * 2).toInt()}px" +
             (if (plan != null) " · ${plan.why}" else "")
-        if (!active || plan == null) return null
+        if (cur == null || plan == null) {
+            // 칠 공이 없다: 1.10 기준으로는 공인데 새 기준이 막은 궤적이 있으면 까닭을 남기고 안전장치가 지켜본다.
+            checkShadow(g, h, c, ts, now, active)
+            return null
+        }
+        if (!active) return null
         if (now < coolUntil) return null
         val at = plan.t - c.offset
         // 다음 프레임을 기다리면 늦을 때 예약한다.
@@ -385,6 +457,7 @@ class Engine {
             lastHow = "볼 거름·$ballWhy"
             tappedSinceRelease = true
             skipTs = ts
+            resolvePending(cur, null)
             startFollow(cur, plan)
             ghostTs = -10.0
             hintTs = -10.0
@@ -408,6 +481,8 @@ class Engine {
         lastHow = plan.why
         // 공이 노란 원 자리에 오는 순간의 크기를 그 자리의 '도착 크기'로 배운다.
         if (g?.green != true) plan.learn?.let { sizes.add(it[0] / c.unit, it[1] / c.unit, it[2] / c.unit, it[3] / c.unit) }
+        // 새 기준이 막았던 바로 이 궤적을 제 계획보다 늦게 치는 것이면 막은 기준 탓으로 센다.
+        resolvePending(cur, now - at)
         // 탭한 뒤에도 이 공이 실제로 도착하는 순간을 재서 구속별 오차를 배운다.
         startFollow(cur, plan)
         // 이 공은 끝. 다음 공은 새 노란 원을 기다린다.
@@ -602,8 +677,10 @@ class Engine {
      *  - 변화구: 지금 궤적을 이어 봐도 노란 원과 어긋나면(아직 덜 꺾임) 위치는 버리고 크기(깊이)로만 잡는다.
      *    공이 옆·아래로 꺾여도 다가오는 깊이는 그대로라서 크기로는 제때 잡힌다.
      */
-    private fun planApproach(cur: Tracker, g: Marker?, h: Marker?, c: EngineCfg): Plan? {
-        if (!approaching(cur, g?.r?.toDouble() ?: (c.targetD / 2.0))) return null
+    private fun planApproach(cur: Tracker, g: Marker?, h: Marker?, c: EngineCfg, ignoreNew: Boolean = false): Plan? {
+        // ignoreNew: 새 기준([NewRule])은 보지 않는다(1.10이라면 어떻게 쳤을지 볼 때)
+        val refR0 = g?.r?.toDouble() ?: (c.targetD / 2.0)
+        if (if (ignoreNew) !approachingBase(cur, refR0) else !approaching(cur, refR0)) return null
         // 처음 본 뒤로 1.6배 넘게 커진 것만 믿는다. 진짜 공은 투수 손(아주 작을 때)부터 보이므로
         // 도착 0.15초 전에도 이미 2배쯤 커져 있다. 제자리에서 조금 커지는 투수 몸 등은 여기서 걸러진다.
         if (cur.growth() < MIN_PLAN_GROWTH) return null
@@ -811,8 +888,17 @@ class Engine {
      *    투수 다리는 커지는 빠르기가 금방 줄어서, 한두 장 뒤에는 위의 '너무 빨리 커짐' 기준을 통과해 버리고
      *    원을 못 봐 던진 순간을 모를 때는 그 기준이 아예 없어서 공으로 보고 0.2~0.35초 일찍 쳤다(시뮬레이션).
      *    손 자리로 따질 수 있을 때 쓰지 않는 것은, 느린 변화구에서 진짜 공도 크기 잡음 때문에 이 값이 낮게 나와 늦게 친 일이 있어서다.
+     * 마지막 세 가지(손 자리, 너무 빨리 커짐, 커지는 빠르기)가 새 기준([NewRule], [newRuleMask])이고, 안전장치가 끌 수 있다.
      */
     private fun approaching(t: Tracker, refR: Double): Boolean {
+        if (!approachingBase(t, refR)) return false
+        val m = newRuleMask(t, refR, false)
+        if ((m and NewRule.ORIGIN.bit) != 0) originBlocked = true
+        return m == 0
+    }
+
+    /** 1.10까지의 기준(새 기준 빼고): 곧게 다가오며 커지는 것인지 */
+    private fun approachingBase(t: Tracker, refR: Double): Boolean {
         if (t.size < 5) return false
         if (t.maxR() < refR * 0.2) return false
         if (t.approach() < 2.0) return false
@@ -821,20 +907,117 @@ class Engine {
         // 공은 가로세로가 함께 커져 넓이가 지름의 제곱 이상으로 는다(한쪽으로만 넓어지는 몸통 등은 제외)
         val ag = t.areaGrowth()
         if (ag > 0 && ag < Math.pow(g, 1.6)) return false
-        if (t.sizeFitErr() >= 0.12) return false
-        // 공이 나온 자리(투수 손)로 따질 수 있으면 그것만 쓴다. 따질 수 없을 때(손 자리를 아직 모르거나 원을 못 봤을 때)만
-        // '커지는 빠르기가 금방 줄면 공이 아니다'(던질 때 드러난 투수 다리)를 쓴다. 이 기준은 느린 변화구(60fps)에서 진짜 공도
-        // 한동안 걸러(잰 크기의 작은 흔들림 탓으로 보인다) 0.1초쯤 늦게 치는 일이 있었다(시뮬레이션, 느린 포크·슬라이더).
-        when (originOk(t, refR)) {
-            false -> { originBlocked = true; return false }
-            null -> if (t.growthKeep() < MIN_GROWTH_KEEP) return false
-            true -> {}
+        return t.sizeFitErr() < 0.12
+    }
+
+    /**
+     * 새 기준([NewRule]) 가운데 이 궤적을 공이 아니라고 막는 것(NewRule.bit 묶음, 없으면 0). 꺼진 기준은 보지 않는다.
+     * all = false면 1.12와 같은 차례로 보다가 처음 막는 것에서 멈추고, true면 막는 것을 다 모은다(까닭 남기기·안전장치용).
+     * 공이 나온 자리(투수 손)로 따질 수 있으면 그것만 쓴다. 따질 수 없을 때(손 자리를 아직 모르거나 원을 못 봤을 때, 그 기준이 꺼졌을 때)만
+     * '커지는 빠르기가 금방 줄면 공이 아니다'(던질 때 드러난 투수 다리)를 쓴다. 이 기준은 느린 변화구(60fps)에서 진짜 공도
+     * 한동안 걸러(잰 크기의 작은 흔들림 탓으로 보인다) 0.1초쯤 늦게 치는 일이 있었다(시뮬레이션, 느린 포크·슬라이더).
+     */
+    private fun newRuleMask(t: Tracker, refR: Double, all: Boolean): Int {
+        var m = 0
+        val o = if (ruleOff[NewRule.ORIGIN.ordinal]) null else originOk(t, refR)
+        if (o == false) {
+            m = m or NewRule.ORIGIN.bit
+            if (!all) return m
         }
-        if (t.lastT() - releaseTs in 0.0..SpeedMap.FLIGHT_MAX) {
+        if (o == null && !ruleOff[NewRule.KEEP.ordinal] && t.growthKeep() < MIN_GROWTH_KEEP) {
+            m = m or NewRule.KEEP.bit
+            if (!all) return m
+        }
+        if (!ruleOff[NewRule.FAST.ordinal] && t.lastT() - releaseTs in 0.0..SpeedMap.FLIGHT_MAX) {
             val big = t.predictSize(4 * refR)
-            if (big != null && big - releaseTs < MIN_FLIGHT_TO_BIG) return false
+            if (big != null && big - releaseTs < MIN_FLIGHT_TO_BIG) m = m or NewRule.FAST.bit
         }
-        return true
+        return m
+    }
+
+    /** 막은 까닭(기준과 그 값). 기록·화면에 남겨 실제 게임에서 어떤 기준이 공을 막는지 알 수 있게 한다. */
+    private fun ruleText(t: Tracker, refR: Double, mask: Int): String {
+        val out = ArrayList<String>()
+        if ((mask and NewRule.ORIGIN.bit) != 0) {
+            val o = originGap(t, refR)
+            out += if (o != null) "${NewRule.ORIGIN.label}: 손에서 ${o[0].toInt()}px(${o[1].toInt()}px까지)" else NewRule.ORIGIN.label
+        }
+        if ((mask and NewRule.KEEP.bit) != 0) {
+            out += String.format(Locale.US, "%s %.2f(%.2f 미만)", NewRule.KEEP.label, t.growthKeep(), MIN_GROWTH_KEEP)
+        }
+        if ((mask and NewRule.FAST.bit) != 0) {
+            val big = t.predictSize(4 * refR)
+            out += if (big != null) String.format(Locale.US, "%s: 던지고 %.2f초(%.2f초 미만)", NewRule.FAST.label, big - releaseTs, MIN_FLIGHT_TO_BIG)
+            else NewRule.FAST.label
+        }
+        return out.joinToString(", ")
+    }
+
+    /**
+     * 칠 공을 못 고른 프레임에서: 1.10 기준으로는 공인데 새 기준이 막은 궤적(shadow)이 있으면 까닭을 화면·기록에 남기고,
+     * 1.10이라면 바로 지금 쳤을 때면 안전장치가 그 공의 결과를 지켜보게 한다([settlePending], [resolvePending]).
+     */
+    private fun checkShadow(g: Marker?, h: Marker?, c: EngineCfg, ts: Double, now: Double, active: Boolean) {
+        val sh = shadow ?: return
+        if (!c.sizeMode) return
+        val refR = g?.r?.toDouble() ?: (c.targetD / 2.0)
+        val mask = newRuleMask(sh, refR, true)
+        if (mask == 0) return
+        if (sh.lastT() == ts) blockedBall = sh.last()
+        val sp = planApproach(sh, g, h, c, ignoreNew = true) ?: return
+        pitchInfo = "공 ${sh.size}번 봄 · 지름 ${(sh.maxR() * 2).toInt()}px · ${sp.why} · 새 기준(${ruleText(sh, refR, mask)})에 걸려 안 침"
+        if (!active || now < coolUntil || now < pendQuiet || pendMask != 0) return
+        // 1.10이라면 지금 쳤을지: 칠 때가 됐고, 원이 떠 있지 않고, 볼로 거르지 않고, 너무 늦지 않았다
+        val at = sp.t - c.offset
+        if (at - now > frameDt * 1.5) return
+        if (now > sp.t + 0.03) return
+        if (c.useMarker && ts - markerOnTs < MARKER_HOLD) return
+        if (ballReason(sp, g ?: h, c, ts) != null) return
+        pendMask = mask
+        pendTrack = sh
+        pendAt = max(at, now)
+        pendUntil = sp.t + PEND_WAIT
+        pendQuiet = sp.t + PEND_QUIET
+    }
+
+    /** 1.10이라면 쳤을 공을 새 기준이 막았는데 기다리는 시간이 지나도록 아무 공도 못 쳤으면, 막은 기준 탓으로 센다. */
+    private fun settlePending(now: Double) {
+        if (pendMask == 0 || now <= pendUntil) return
+        judged++
+        strike(pendMask)
+        pendMask = 0
+        pendTrack = null
+    }
+
+    /**
+     * 공을 쳤거나(late = 제 계획보다 늦게 친 정도, 초) 볼로 보냈다(late = null).
+     * 새 기준이 막았던 바로 그 궤적을 늦게 친 것이면 막은 기준 탓으로 센다. 다른 궤적을 쳤으면 막은 것이 공이 아니었을 수 있으니 세지 않는다.
+     */
+    private fun resolvePending(cur: Tracker, late: Double?) {
+        judged++
+        if (pendMask == 0) return
+        if (late != null && pendTrack === cur && late > PEND_LATE) strike(pendMask)
+        pendMask = 0
+        pendTrack = null
+    }
+
+    @Synchronized private fun strike(mask: Int) {
+        val off = ArrayList<String>()
+        for (r in NewRule.values()) {
+            if ((mask and r.bit) == 0 || ruleOff[r.ordinal]) continue
+            // 앞서 센 것이 오래전(결과가 난 공 STRIKE_SPAN개보다 전)이면 잊고 새로 센다: 볼을 우연히 막아 안 친 것 같은
+            // 드문 일이 오래 쌓여 기준을 끄지 않게(시뮬레이션에서 볼이 섞이면 공 100개에 1번쯤 이렇게 세어졌다).
+            if (judged - ruleStrikeAt[r.ordinal] > STRIKE_SPAN) ruleStrikes[r.ordinal] = 0
+            ruleStrikeAt[r.ordinal] = judged
+            if (++ruleStrikes[r.ordinal] >= VALVE_STRIKES) {
+                ruleOff[r.ordinal] = true
+                off.add("'${r.label}'")
+            }
+        }
+        if (off.isNotEmpty()) {
+            notice = off.joinToString(", ") + " 기준이 진짜 공을 막는 것 같아 껐어요"
+            rulesChanged = true
+        }
     }
 
     /** 배운 투수 손 자리(공이 처음 보이는 자리). 모자라거나 들쭉날쭉하면 null. */
@@ -857,26 +1040,42 @@ class Engine {
      * 손 자리를 아직 모르거나(처음 몇 공), 도착 자리(원)를 모르거나, 던진 때를 모르면 따질 수 없어 null.
      */
     private fun originOk(t: Tracker, refR: Double): Boolean? {
+        val o = originGap(t, refR) ?: return null
+        return o[0] <= o[1]
+    }
+
+    /** [originOk]에 쓰는 값: [처음 보인 자리가 손에서 떨어진 거리, 허용 거리](px). 따질 수 없으면 null. */
+    private fun originGap(t: Tracker, refR: Double): DoubleArray? {
         val m = target ?: return null
         if (t.bornT - releaseTs !in 0.0..SpeedMap.FLIGHT_MAX) return null
         val rel = releasePoint(unitNow) ?: return null
         val rArr = if (m.solid) refR * GHOST_TO_BALL else refR
         val d = hypot(m.x - rel[0], m.y - rel[1])
         val f = ((t.bornR / rArr - 1.0 / REL_DEPTH) / (1 - 1.0 / REL_DEPTH)).coerceIn(0.0, 1.0)
-        return hypot(t.bornX - rel[0], t.bornY - rel[1]) <= 2 * rArr + f * (d + 4 * rArr)
+        return doubleArrayOf(hypot(t.bornX - rel[0], t.bornY - rel[1]), 2 * rArr + f * (d + 4 * rArr))
     }
 
     /** 원근 궤적에서 위치가 이만큼(px) 넘게 벗어나면 매끄럽지 않다(잡티): 2.5px 또는 지금 공 반지름의 25% 중 큰 것 */
     private fun posErrLim(t: Tracker): Double = max(2.5, 0.25 * (t.last()?.r ?: 0f))
 
+    /** 공으로 볼 궤적을 고른다. 1.10 기준으로는 공인데 새 기준에 막힌 궤적 가운데 가장 공다운 것은 [shadow]에 둔다. */
     private fun pick(c: EngineCfg, refR: Double): Tracker? {
         var bestT: Tracker? = null
         var bestS = Double.NEGATIVE_INFINITY
+        var shadowS = Double.NEGATIVE_INFINITY
+        shadow = null
         for (t in tracks) {
             if (t.size < 3) continue
             val s = if (c.sizeMode) {
-                if (!approaching(t, refR)) continue
-                t.size - t.sizeFitErr() * 20
+                if (!approachingBase(t, refR)) continue
+                val sc = t.size - t.sizeFitErr() * 20
+                val m = newRuleMask(t, refR, false)
+                if (m != 0) {
+                    if ((m and NewRule.ORIGIN.bit) != 0) originBlocked = true
+                    if (sc > shadowS) { shadowS = sc; shadow = t }
+                    continue
+                }
+                sc
             } else {
                 if (t.speed() < c.unit * 0.25) continue
                 t.size.toDouble()
@@ -932,6 +1131,19 @@ class Engine {
          * 공이 나온 자리(투수 손)로 따질 수 없을 때만 쓴다([approaching]).
          */
         const val MIN_GROWTH_KEEP = 0.5
+        /** 안전장치: 새 기준 하나가 진짜 공을 막은 것으로 이만큼 세어지면 그 기준을 끈다 */
+        const val VALVE_STRIKES = 2
+        /** 이어서 셀 수 있는 사이: 앞서 센 것이 결과가 난 공 이만큼 안에 있어야 한다(최근 5개 공 안에 두 번이면 끈다) */
+        const val STRIKE_SPAN = 4
+        /**
+         * 1.10이라면 쳤을 공을 새 기준이 막은 뒤, 그 공이 도착할 때(예상)부터 이만큼(초) 지나도록 아무 공도 못 치면 못 친 것으로 센다.
+         * 막은 것이 투수 다리 같은 것이었다면 진짜 공은 그 안에 와서 쳐진다(시뮬레이션에서 그런 것은 진짜 공보다 0.2~0.5초 일찍 칠 뻔했다).
+         */
+        const val PEND_WAIT = 0.7
+        /** 한 공에서 한 번만 센다: 막은 공이 도착할 때(예상)부터 이만큼(초)은 새로 세지 않는다 */
+        const val PEND_QUIET = 1.2
+        /** 새 기준이 막았던 바로 그 궤적을 제 계획보다 이만큼(초) 넘게 늦게 쳤으면 막은 기준 탓으로 센다 */
+        const val PEND_LATE = 0.04
         /** 궤적이 매끄럽지 않을 때 맨 앞에서 버려 볼 점 수(던지기 직전 공 옆 잡티가 붙은 경우, [Tracker.dropStrayHead]) */
         const val MAX_STRAY_HEAD = 2
         /** 맨 앞 점을 버린 뒤 남아야 하는 점 수(너무 적으면 아무 궤적이나 매끄러워 보인다) */

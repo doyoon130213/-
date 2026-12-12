@@ -343,7 +343,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         a.toggle("노란 원 자리를 탭", { cfg.tapMarker }) { cfg.tapMarker = it }
         learnedTv = text("", 12f, mut)
         a.addView(learnedTv)
-        a.addView(btn("배운 것 지우기 (도착 크기·구속별 보정)", 12f) { svc.clearLearned(); refresh() })
+        a.addView(btn("배운 것 지우기 (도착 크기·구속별 보정·새 기준)", 12f) { svc.clearLearned(); refresh() })
 
         a.label("언제 탭할까")
         a.seg(listOf("공이 커지면", "지점에 도착"), { if (cfg.sizeMode) 0 else 1 }) { cfg.sizeMode = it == 0 }
@@ -447,7 +447,7 @@ class Panel(private val svc: CaptureService, private val wm: WindowManager) {
         val n = svc.learnedCount
         val size = if (n == 0) "배운 도착 크기: 아직 없음 (노란 원이 뜨는 공을 치면 배워요)"
         else "배운 도착 크기: 공 ${n}개 (코스마다 따로 기억)"
-        return "$size\n구속별 보정: ${svc.speedLearned}"
+        return "$size\n구속별 보정: ${svc.speedLearned}\n새 기준: ${svc.rulesInfo}"
     }
 
     fun status() {

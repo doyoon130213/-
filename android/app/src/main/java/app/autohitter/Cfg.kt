@@ -54,6 +54,8 @@ class Cfg(ctx: Context) {
     @Volatile var sizeMap: String = sp.getString("sizeMap", "") ?: ""
     /** 구속별 타이밍 보정에 쓰는 기록(SpeedMap.encode) */
     @Volatile var speedMap: String = sp.getString("speedMap", "") ?: ""
+    /** 안전장치가 끈 새 기준(Engine.rulesOffMask). '배운 것 지우기'로 다시 켠다. */
+    @Volatile var rulesOff = sp.getInt("rulesOff", 0)
     var panelX = sp.getInt("panelX", -1)
     var panelY = sp.getInt("panelY", -1)
     var bubX = sp.getInt("bubX", -1)
@@ -123,7 +125,7 @@ class Cfg(ctx: Context) {
             .putBoolean("curve", curve).putInt("offset", offset).putInt("cooldown", cooldown)
             .putInt("hold", hold).putBoolean("guide", guide).putBoolean("ballSet", ballSet).putBoolean("moveOnly", moveOnly)
             .putBoolean("useMarker", useMarker).putBoolean("tapMarker", tapMarker).putBoolean("takeBalls", takeBalls).putBoolean("autoRecord", autoRecord)
-            .putString("sizeMap", sizeMap).putString("speedMap", speedMap)
+            .putString("sizeMap", sizeMap).putString("speedMap", speedMap).putInt("rulesOff", rulesOff)
             .putInt("panelX", panelX).putInt("panelY", panelY).putInt("bubX", bubX).putInt("bubY", bubY)
             .apply()
     }

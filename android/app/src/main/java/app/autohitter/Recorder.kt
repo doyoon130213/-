@@ -23,6 +23,7 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200, privat
         val tap: TapPlan?,                     // 이 프레임에서 예약한 탭
         val info: String,
         val skip: Boolean = false,             // 이 프레임에서 볼이라 치지 않고 보냈다
+        val blocked: Boolean = false,          // ball이 '1.10 기준으로는 공인데 새 기준에 막혀 안 친 것'이다
     )
 
     /** 공 하나의 기록(그릴 프레임만)과 그 공을 어떻게 했는지. missed = 공이나 투구 원을 봤는데 치지도 거르지도 않았다. */
@@ -55,12 +56,15 @@ class Recorder(private val cap: Int = 80, private val maxSide: Int = 200, privat
             for (x in 0 until w) buf[dst + x] = px[src + x * sc]
         }
         val skip = e.skipTs == ts
+        // 공으로 본 것이 없으면 새 기준에 막힌 것이라도 남긴다(기록에서 크기가 어떻게 커졌는지 보이게)
+        val blocked = if (e.seen) null else e.blockedBall
         ring[head] = Shot(
             ts, w, h, sc, rx, ry, buf,
-            e.cands.map { it.ball }, if (e.seen) e.lastBall else null, e.rawMarker, e.target, tap, e.pitchInfo, skip,
+            e.cands.map { it.ball }, if (e.seen) e.lastBall else blocked, e.rawMarker, e.target, tap, e.pitchInfo, skip,
+            blocked != null,
         )
         head = (head + 1) % cap
-        if (e.seen || e.rawMarker != null || tap != null || skip) {
+        if (e.seen || blocked != null || e.rawMarker != null || tap != null || skip) {
             lastEvent = ts
             armed = true
         }
@@ -191,7 +195,7 @@ class SheetPlan(shots: List<Recorder.Shot>, headerLines: Int) {
     fun label(s: Recorder.Shot): String {
         val ms = ((s.ts - t0) * 1000).toInt()
         var t = (if (ms > 0) "+" else "") + "${ms}ms"
-        s.ball?.let { t += "  지름${(it.r * 2).toInt()}" }
+        s.ball?.let { t += "  지름${(it.r * 2).toInt()}" + (if (s.blocked) " 막힘" else "") }
         if (s.tap != null) t += "  예약"
         if (s === tapShot) t += "  ●탭"
         return t

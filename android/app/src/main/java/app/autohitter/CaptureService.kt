@@ -71,6 +71,7 @@ class CaptureService : Service() {
     val learnedCount get() = engine.sizes.size
     val speedInfo get() = engine.speedInfo
     val speedLearned get() = engine.speeds.describe()
+    val rulesInfo get() = engine.rulesInfo()
     @Volatile var taps = 0; private set
     private var autoSaved = 0       // 이번에 켠 뒤 자동으로 저장한 '못 친 공' 기록 수
     @Volatile var tapFailed = false; private set
@@ -104,6 +105,7 @@ class CaptureService : Service() {
         cfg = Cfg(this)
         engine.sizes.decode(cfg.sizeMap)
         engine.speeds.decode(cfg.speedMap)
+        engine.rulesOffMask = cfg.rulesOff
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
     }
 
@@ -588,9 +590,10 @@ class CaptureService : Service() {
             "${fps.toInt()}fps · 타이밍 ${c.offset}ms · 쉬는 시간 ${c.cooldown}ms · 볼 거르기 ${if (c.takeBalls) "켬" else "끔"} · 마지막 탭 기준: ${engine.lastHow.ifEmpty { "-" }}",
             "저장할 때 엔진: ${engine.pitchInfo.ifEmpty { "-" }}",
             "구속: ${engine.speedInfo.ifEmpty { "-" }} · 구속별 보정: ${engine.speeds.describe()}",
+            "새 기준: ${engine.rulesInfo()}",
             "배운 도착 크기 ${engine.sizes.size}개 · 노란원 대비 ${k}배 · 화면 ${screenW}x$screenH · 캡처 ${fw}x$fh",
             "감지 영역: $area",
-            "초록=공으로 본 것  회색=공 후보  노랑=노란 원  보라=초록 원(볼)  주황+=목표  빨간 테두리=탭 순간",
+            "초록=공으로 본 것  빨간 주황=새 기준에 막혀 안 친 공  회색=공 후보  노랑=노란 원  보라=초록 원(볼)  주황+=목표  빨간 테두리=탭 순간",
         )
     }
 
@@ -598,7 +601,19 @@ class CaptureService : Service() {
     fun clearLearned() {
         engine.sizes.clear()
         engine.speeds.clear()
-        say("배운 도착 크기와 구속별 보정을 지웠어요")
+        engine.clearRules()
+        cfg.rulesOff = 0
+        cfg.save()
+        say("배운 도착 크기와 구속별 보정을 지우고, 꺼졌던 새 기준을 다시 켰어요")
+    }
+
+    /** 안전장치가 새 기준을 껐으면 저장하고(다시 켜도 꺼진 채로) 알린다. */
+    private fun saveRules() {
+        if (!engine.rulesChanged) return
+        engine.rulesChanged = false
+        cfg.rulesOff = engine.rulesOffMask
+        cfg.save()
+        say(engine.notice, 6000)
     }
 
     /** 새로 배운 도착 크기·구속별 보정을 저장한다(앱을 다시 켜도 이어서 쓴다). */
@@ -614,6 +629,7 @@ class CaptureService : Service() {
     private val uiTick = object : Runnable {
         override fun run() {
             saveLearned()
+            saveRules()
             panel?.status()
             guide?.invalidate()
             main.postDelayed(this, 100)
